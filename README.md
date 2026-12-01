@@ -1,5 +1,10 @@
 # BitwigOS
 
+[![Build](https://github.com/mulgikapsad/BitwigOS/actions/workflows/build.yml/badge.svg)](https://github.com/mulgikapsad/BitwigOS/actions/workflows/build.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+[![Platform: Linux](https://img.shields.io/badge/Platform-Linux-blue.svg)](https://www.debian.org/)
+[![Arch: x86_64](https://img.shields.io/badge/Arch-x86__64-lightgrey.svg)]()
+
 Минимальный дистрибутив Linux для работы со звуком и живых выступлений на базе
 Bitwig Studio. Основа — Debian stable (netinst, без десктопа). Цель — суперлёгкая
 система без лишних компонентов: только Xorg, лёгкий WM, PipeWire, USB audio/MIDI

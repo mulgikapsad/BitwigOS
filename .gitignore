@@ -10,3 +10,5 @@ backups/
 # archive/
 # os
 .DS_Store
+tmp/
+archive/*.deb
