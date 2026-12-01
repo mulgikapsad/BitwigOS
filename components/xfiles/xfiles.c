@@ -541,6 +541,9 @@ static Entry *ents;
 static int nents, capents;
 static unsigned char *sel;
 static char cwd[PATH_MAX];
+static char arc_base[PATH_MAX]; /* display name of current archive */
+static char arc_parent_dir[PATH_MAX]; /* parent dir of top-level archive */
+static char arc_top_name[PATH_MAX]; /* basename of top-level archive */
 
 /* ---------- text viewer state ---------- */
 static int text_mode;
@@ -806,15 +809,15 @@ static void ensure_visible(int i) {
 
 static void set_title(void) {
     char t[PATH_MAX + 40];
-    if (in_archive) {
-        const char *a = strrchr(arc_path, '/');
-        a = a && a[1] ? a + 1 : arc_path;
-        if (arc_sub[0]) snprintf(t, sizeof t, "[%s] %s - xfiles", a, arc_sub);
-        else snprintf(t, sizeof t, "[%s] - xfiles", a);
+    if (text_mode) {
+        snprintf(t, sizeof t, "%s%s", base_of(text_path), text_modified ? " *" : "");
+    } else if (in_archive) {
+        if (arc_top_name[0]) snprintf(t, sizeof t, "[%s]", arc_top_name);
+        else snprintf(t, sizeof t, "archive");
     } else {
         const char *b = strrchr(cwd, '/');
         b = (b && b[1]) ? b + 1 : cwd;
-        snprintf(t, sizeof t, "%s - xfiles", b);
+        snprintf(t, sizeof t, "%s", b);
     }
     XChangeProperty(dpy, mainwin, A_NAME, A_UTF8, 8, PropModeReplace, (unsigned char *)t, (int)strlen(t));
     XStoreName(dpy, mainwin, t);
@@ -861,15 +864,20 @@ static void hist_push(const char *rp) {
 static int go(const char *path, int push, const char *select_name);
 
 static char *arc_tmpfile, *arc_tmpdir; /* temp backing for current nested level */
-typedef struct { char path[PATH_MAX], sub[PATH_MAX]; char *tmpfile, *tmpdir; char sel[256]; } ArcFrame;
+typedef struct { char path[PATH_MAX], sub[PATH_MAX], base[PATH_MAX]; char *tmpfile, *tmpdir; char sel[256]; } ArcFrame;
 #define ARC_MAX_DEPTH 8
 static ArcFrame arcstk[ARC_MAX_DEPTH];
 static int arcsp;
 
 static void arc_sync_cwd(void) {
     if (!in_archive) return;
-    if (arc_sub[0]) snprintf(cwd, sizeof cwd, "%s/%s", arc_path, arc_sub);
-    else snprintf(cwd, sizeof cwd, "%s", arc_path);
+    if (arc_parent_dir[0] && arc_base[0]) {
+        if (arc_sub[0]) snprintf(cwd, sizeof cwd, "%s/%s/%s", arc_parent_dir, arc_base, arc_sub);
+        else snprintf(cwd, sizeof cwd, "%s/%s", arc_parent_dir, arc_base);
+    } else {
+        if (arc_sub[0]) snprintf(cwd, sizeof cwd, "%s/%s", arc_base, arc_sub);
+        else snprintf(cwd, sizeof cwd, "%s", arc_base);
+    }
 }
 static void arc_cleanup_current(void) {
     if (arc_tmpfile) { unlink(arc_tmpfile); free(arc_tmpfile); arc_tmpfile = NULL; }
@@ -883,7 +891,7 @@ static void arc_leave_all(void) {
         if (arcstk[arcsp].tmpdir) { rmdir(arcstk[arcsp].tmpdir); free(arcstk[arcsp].tmpdir); arcstk[arcsp].tmpdir = NULL; }
     }
     in_archive = 0;
-    arc_path[0] = arc_sub[0] = 0;
+    arc_path[0] = arc_sub[0] = arc_base[0] = 0;
 }
 static int ends_with_ci(const char *s, const char *suf) {
     size_t a = strlen(s), b = strlen(suf);
@@ -1166,12 +1174,14 @@ static int arc_enter_nested(const char *member, const char *name) {
     ArcFrame *f = &arcstk[arcsp++];
     snprintf(f->path, sizeof f->path, "%s", arc_path);
     snprintf(f->sub, sizeof f->sub, "%s", arc_sub);
+    snprintf(f->base, sizeof f->base, "%s", arc_base);
     snprintf(f->sel, sizeof f->sel, "%s", name);
     f->tmpfile = arc_tmpfile;
     f->tmpdir = arc_tmpdir;
 
     snprintf(arc_path, sizeof arc_path, "%s", file);
     arc_sub[0] = 0;
+    snprintf(arc_base, sizeof arc_base, "%s/%s", f->base, name);
     arc_tmpfile = strdup(file);
     arc_tmpdir = strdup(dir);
     in_archive = 1;
@@ -1202,14 +1212,23 @@ static int arc_enter(const char *file, int push, const char *select_name) {
     int was_in = in_archive;
     char old_cwd[PATH_MAX]; snprintf(old_cwd, sizeof old_cwd, "%s", cwd);
     if (in_archive) arc_leave_all();
+    edit_active = 0;
     arcsp = 0;
     arc_tmpfile = arc_tmpdir = NULL;
     snprintf(arc_path, sizeof arc_path, "%s", rp);
     arc_sub[0] = 0;
+    const char *a = strrchr(rp, '/');
+    a = a && a[1] ? a + 1 : rp;
+    snprintf(arc_top_name, sizeof arc_top_name, "%s", a);
+    snprintf(arc_base, sizeof arc_base, "[%s]", a);
+    char parent[PATH_MAX]; snprintf(parent, sizeof parent, "%s", rp);
+    char *sl = strrchr(parent, '/');
+    if (sl) *sl = 0; else snprintf(parent, sizeof parent, ".");
+    snprintf(arc_parent_dir, sizeof arc_parent_dir, "%s", parent);
     in_archive = 1;
     arc_sync_cwd();
     if (!load_dir()) {
-        in_archive = 0; arc_path[0] = arc_sub[0] = 0;
+        in_archive = 0; arc_path[0] = arc_sub[0] = 0; arc_base[0] = 0; arc_parent_dir[0] = arc_top_name[0] = 0;
         snprintf(cwd, sizeof cwd, "%s", old_cwd);
         set_msg("Cannot read archive: %s", base_of(rp));
         return 0;
@@ -1233,6 +1252,7 @@ static void arc_open_dir(const char *name) {
     if (arc_sub[0]) snprintf(next, sizeof next, "%s/%s", arc_sub, name);
     else snprintf(next, sizeof next, "%s", name);
     snprintf(arc_sub, sizeof arc_sub, "%s", next);
+    edit_active = 0;
     arc_sync_cwd();
     if (!load_dir()) {
         snprintf(arc_sub, sizeof arc_sub, "%s", old);
@@ -1255,6 +1275,7 @@ static void arc_up(void) {
             ArcFrame *f = &arcstk[arcsp];
             snprintf(arc_path, sizeof arc_path, "%s", f->path);
             snprintf(arc_sub, sizeof arc_sub, "%s", f->sub);
+            snprintf(arc_base, sizeof arc_base, "%s", f->base);
             arc_tmpfile = f->tmpfile; arc_tmpdir = f->tmpdir;
             f->tmpfile = f->tmpdir = NULL;
             in_archive = 1;
@@ -2830,6 +2851,7 @@ static void text_open(const char *path) {
     text_mode = 1;
     edit_active = 0;
     search_active = 0;
+    set_title();
     memset(&search_ed, 0, sizeof search_ed);
     text_search_clear();
     dirty = 1;
@@ -3278,6 +3300,7 @@ static void text_save(void) {
     if (rename(tmp, text_path) != 0) { unlink(tmp); set_msg("Cannot save %s", base_of(text_path)); return; }
     text_modified = 0;
     set_msg("Saved %s", base_of(text_path));
+    set_title();
     dirty = 1;
 }
 
@@ -3304,6 +3327,7 @@ static void text_save_as(const char *newname) {
     snprintf(text_path, sizeof text_path, "%s", out);
     text_modified = 0;
     set_msg("Saved %s", newname);
+    set_title();
     dirty = 1;
 }
 
@@ -4498,7 +4522,7 @@ static void main_key(XKeyEvent *ke) {
             last_op_clear();
             return;
         case XK_h: show_hidden = !show_hidden; reload(); return;
-        case XK_l: edit_active = 1; edit_set(&pathed, cwd); return;
+        case XK_l: if (in_archive) return; edit_active = 1; edit_set(&pathed, cwd); return;
         case XK_m:
             if (shift) open_context_menu_key(); else open_places_menu();
             return;
@@ -4770,7 +4794,7 @@ static void main_button(XButtonEvent *be) {
                 else go_up();
                 return;
             }
-        if (x >= px) {
+        if (x >= px && !in_archive) {
             if (!edit_active) { edit_active = 1; edit_set(&pathed, cwd); }
             else edit_click(&pathed, x - px);
             dirty = 1;
