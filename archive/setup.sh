@@ -7,12 +7,14 @@
 #
 # Рядом со скриптом должны лежать (оба необязательны):
 #   bitwig.deb        установщик Bitwig Studio
-#   xpanel_*.deb   панель (собирается build-deb.sh)
+#   xpanel_*.deb      панель (собирается build-deb.sh)
+#   xfiles_*.deb      файловый менеджер (обязателен)
 #
 # Можно указать другой файл Bitwig явно: sudo bash setup.sh /путь/к/файлу.deb
 #
 # Панель из xpanel_*.deb ставится в систему (/usr/bin/xpanel) и
-# запускается при входе.
+# запускается при входе. Файловый менеджер из xfiles_*.deb ставится в
+# /usr/bin/xfiles.
 #
 # Переменные окружения (необязательно):
 #   TARGET_USER=имя        пользователь для автовхода (по умолчанию тот, кто вызвал sudo)
@@ -88,15 +90,16 @@ done
 echo "==> [2/7] Графика: Xorg + Openbox"
 "${APT[@]}" \
   xserver-xorg-core xserver-xorg-input-libinput xinit x11-xserver-utils \
-  libgl1-mesa-dri openbox xterm pcmanfm-qt nano \
+  libgl1-mesa-dri openbox xterm \
   dbus-user-session dbus-x11 libpam-systemd \
   fonts-dejavu-core xfonts-base xdg-utils \
-  gvfs udisks2 exfatprogs ntfs-3g sudo
+  ntfs-3g sudo
 
-# Дополнительные Qt-программы. Ставятся по одной: если какого-то пакета нет
+# Утилиты, которые вызывает xfiles для архивов (отдельных программ для
+# пользователя нет). Ставятся по одной: если какого-то пакета нет
 # в репозитории, скрипт не падает, а пропускает его.
-echo "    Дополнительные программы (инструменты для архивов в xfiles)"
-for pkg in qt6-qpa-plugins libxcb-cursor0 zip unzip p7zip-full 7zip tar binutils qmmp obconf-qt; do
+echo "    Утилиты для архивов в xfiles"
+for pkg in zip unzip p7zip-full 7zip tar binutils; do
   "${APT[@]}" "$pkg" || echo "    (пакет $pkg не установился, пропускаю)"
 done
 
@@ -253,9 +256,10 @@ FM_DEB="$(ls -1 "$SCRIPT_DIR"/xfiles_*.deb 2>/dev/null | sort -V | tail -n1 || t
 if [[ -n "$FM_DEB" ]]; then
   echo "    Устанавливаю файловый менеджер: $FM_DEB"
   apt-get install -y --no-install-recommends --reinstall "$FM_DEB" \
-    || echo "    (xfiles не установился, пропускаю)"
+    || { echo "ОШИБКА: xfiles не установился." >&2; exit 1; }
 else
-  echo "    xfiles_*.deb рядом со скриптом не найден, остаётся pcmanfm-qt."
+  echo "ОШИБКА: xfiles_*.deb рядом со скриптом не найден (файловый менеджер обязателен)." >&2
+  exit 1
 fi
 
 echo "==> [3/7] Звук: PipeWire + USB-аудио и MIDI"
@@ -566,8 +570,8 @@ cat > "$USER_HOME/.config/openbox/menu.xml" <<'EOF'
     <item label="bitwig">
       <action name="Execute"><command>bitwig-studio</command></action>
     </item>
-    <item label="pcmanfm">
-      <action name="Execute"><command>pcmanfm-qt</command></action>
+    <item label="xfiles">
+      <action name="Execute"><command>xfiles</command></action>
     </item>
     <item label="xterm">
       <action name="Execute"><command>xterm -geometry 116x38</command></action>
@@ -575,16 +579,11 @@ cat > "$USER_HOME/.config/openbox/menu.xml" <<'EOF'
   </menu>
 </openbox_menu>
 EOF
-# Если xfiles установлен, в меню вместо pcmanfm-qt используем его
-if command -v xfiles >/dev/null; then
-  sed -i 's|<item label="pcmanfm">|<item label="xfiles">|; s|<command>pcmanfm-qt</command>|<command>xfiles</command>|' \
-    "$USER_HOME/.config/openbox/menu.xml"
-fi
 
 # Тема Openbox xtheme: без рамок, только заголовок окна, цвета как у xfiles/xpanel
 mkdir -p "$USER_HOME/.themes/xtheme/openbox-3"
 cat > "$USER_HOME/.themes/xtheme/openbox-3/themerc" <<'EOF_THEME'
-# xtheme: плоская тема: заголовок активного окна чёрный, неактивного серый, рамка чёрная 1 px
+# xtheme: плоская тема в цветах xpanel/xfiles: заголовок активного окна #444444, неактивного #222222, рамка 1 px #555555
 *.font: shadow=n
 border.width: 1
 padding.width: 6
@@ -595,32 +594,32 @@ window.client.padding.height: 0
 window.label.text.justify: left
 
 window.active.title.bg: flat solid
-window.active.title.bg.color: #000000
+window.active.title.bg.color: #444444
 window.inactive.title.bg: flat solid
-window.inactive.title.bg.color: #555555
+window.inactive.title.bg.color: #222222
 window.active.label.bg: parentrelative
 window.inactive.label.bg: parentrelative
-window.active.label.text.color: #ffffff
-window.inactive.label.text.color: #dddddd
-window.active.border.color: #000000
-window.inactive.border.color: #000000
-window.active.client.color: #000000
-window.inactive.client.color: #000000
-window.active.title.separator.color: #000000
-window.inactive.title.separator.color: #000000
+window.active.label.text.color: #eeeeee
+window.inactive.label.text.color: #999999
+window.active.border.color: #555555
+window.inactive.border.color: #555555
+window.active.client.color: #222222
+window.inactive.client.color: #222222
+window.active.title.separator.color: #444444
+window.inactive.title.separator.color: #222222
 
 window.active.button.*.bg: parentrelative
 window.inactive.button.*.bg: parentrelative
 window.active.button.hover.bg: flat solid
-window.active.button.hover.bg.color: #333333
+window.active.button.hover.bg.color: #555555
 window.active.button.pressed.bg: flat solid
-window.active.button.pressed.bg.color: #555555
+window.active.button.pressed.bg.color: #666666
 window.inactive.button.hover.bg: flat solid
-window.inactive.button.hover.bg.color: #6a6a6a
+window.inactive.button.hover.bg.color: #444444
 window.inactive.button.pressed.bg: flat solid
-window.inactive.button.pressed.bg.color: #777777
-window.active.button.*.image.color: #ffffff
-window.inactive.button.*.image.color: #dddddd
+window.inactive.button.pressed.bg.color: #555555
+window.active.button.*.image.color: #eeeeee
+window.inactive.button.*.image.color: #999999
 
 menu.border.width: 1
 menu.border.color: #555555
@@ -630,12 +629,13 @@ menu.title.bg.color: #252525
 menu.title.text.color: #999999
 menu.title.text.justify: left
 menu.items.bg: flat solid
-menu.items.bg.color: #2a2a2a
+menu.items.bg.color: #252525
 menu.items.text.color: #eeeeee
 menu.items.disabled.text.color: #777777
-menu.items.active.bg: flat solid
-menu.items.active.bg.color: #2f5f9e
-menu.items.active.text.color: #ffffff
+menu.items.active.bg: flat solid border
+menu.items.active.bg.color: #444444
+menu.items.active.bg.border.color: #888888
+menu.items.active.text.color: #eeeeee
 menu.separator.width: 1
 menu.separator.padding.width: 6
 menu.separator.padding.height: 3
@@ -649,20 +649,20 @@ osd.bg.color: #252525
 osd.label.bg: flat solid
 osd.label.bg.color: #252525
 osd.label.text.color: #eeeeee
-osd.hilight.bg: flat solid
-osd.hilight.bg.color: #252525
-osd.hilight.bg.border.color: #ffffff
+osd.hilight.bg: flat solid border
+osd.hilight.bg.color: #444444
+osd.hilight.bg.border.color: #888888
 osd.unhilight.bg: flat solid
 osd.unhilight.bg.color: #252525
 osd.active.label.bg: parentrelative
 osd.inactive.label.bg: parentrelative
-osd.active.label.text.color: #ffffff
+osd.active.label.text.color: #eeeeee
 osd.inactive.label.text.color: #999999
 EOF_THEME
 chown -R "$TARGET_USER":"$TARGET_USER" "$USER_HOME/.themes"
 
 # Openbox rc.xml: клавиши громкости и правило для панели.
-# Если rc.xml ещё нет (obconf-qt его создаёт при первом сохранении), берём системный.
+# Если rc.xml ещё нет, берём системный.
 RC="$USER_HOME/.config/openbox/rc.xml"
 if [[ ! -f "$RC" && -f /etc/xdg/openbox/rc.xml ]]; then
   cp /etc/xdg/openbox/rc.xml "$RC"
@@ -686,8 +686,9 @@ if [[ -f "$RC" ]]; then
     INS="$APP" awk '!d && /<\/applications>/ { print ENVIRON["INS"]; d=1 } { print }' "$RC" > "$RC.new" \
       && mv "$RC.new" "$RC"
   fi
-  # Тема xtheme; в заголовке окна название, свернуть в заголовок (S) и закрыть
-  perl -0pi -e 's|(<theme>\s*<name>)[^<]*(</name>)|${1}xtheme${2}|; s|<titleLayout>[^<]*</titleLayout>|<titleLayout>LSC</titleLayout>|' "$RC"
+  # Тема xtheme; в заголовке окна название, свернуть в заголовок (S) и закрыть;
+  # без анимации сворачивания, один рабочий стол (без всплывающей подсказки при смене)
+  perl -0pi -e 's|(<theme>\s*<name>)[^<]*(</name>)|${1}xtheme${2}|; s|<titleLayout>[^<]*</titleLayout>|<titleLayout>LSC</titleLayout>|; s|(<animateIconify>)[^<]*(</animateIconify>)|${1}no${2}|; s|(<desktops>.*?<number>)[^<]*(</number>)|${1}1${2}|s; s|(<popupTime>)[^<]*(</popupTime>)|${1}0${2}|' "$RC"
   # Клавиша Win поднимает панель поверх окон; Alt-Tab показывает переключатель
   # окон панели (список без иконок, тонкая белая рамка). Без xpanel стандартный
   # Alt-Tab Openbox остаётся как есть.

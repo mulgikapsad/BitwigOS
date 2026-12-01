@@ -445,9 +445,18 @@ static void draw_icon(Drawable d, int x, int y, int kind, unsigned bg) {
 
 typedef struct {
     char s[600];
-    int cur, sel, off;
+    int cur, sel_start, sel_end, sel_anchor, off;
 } Edit;
 #define EDIT_MAX 500
+
+static int edit_active;
+static int edit_readonly;
+static int edit_drag_anchor = -1;
+static char *edit_clip;
+static size_t edit_clip_len;
+static int edit_xsel_owner;
+static char edit_undo_buf[600];
+static int edit_undo_valid;
 
 static void edit_set(Edit *e, const char *t) {
     size_t n = strlen(t);
@@ -458,11 +467,20 @@ static void edit_set(Edit *e, const char *t) {
     memcpy(e->s, t, n);
     e->s[n] = 0;
     e->cur = (int)n;
-    e->sel = 1;
+    e->sel_start = -1;
+    e->sel_end = -1;
+    e->sel_anchor = -1;
     e->off = 0;
+    edit_undo_valid = 0;
 }
 static void edit_insert(Edit *e, const char *t, int n) {
-    if (e->sel) { e->s[0] = 0; e->cur = 0; e->sel = 0; }
+    if (e->sel_start >= 0 && e->sel_end > e->sel_start) {
+        /* delete selection */
+        int a = e->sel_start, b = e->sel_end;
+        memmove(e->s + a, e->s + b, (size_t)(strlen(e->s) - (size_t)b + 1));
+        e->cur = a;
+        e->sel_start = e->sel_end = -1;
+    }
     int len = (int)strlen(e->s);
     if (len + n > EDIT_MAX) return;
     memmove(e->s + e->cur + n, e->s + e->cur, (size_t)(len - e->cur + 1));
@@ -472,10 +490,138 @@ static void edit_insert(Edit *e, const char *t, int n) {
 /* Returns 1 if the key was used. lat = Latin keysym (layout independent). */
 static int edit_key(Edit *e, KeySym ks, KeySym lat, const char *txt, int n, unsigned st) {
     int len = (int)strlen(e->s);
-    if ((st & ControlMask) && lat == XK_a) { e->sel = 1; e->cur = len; return 1; }
+    int ctrl = (st & ControlMask) != 0;
+    /* read-only mode: only selection and copy allowed */
+    if (edit_readonly) {
+        int has_sel = (e->sel_start >= 0 && e->sel_end >= 0 && e->sel_start != e->sel_end);
+        int shift = (st & ShiftMask) != 0;
+        if (ctrl && lat == XK_a) { e->sel_start = 0; e->sel_end = len; e->cur = len; return 1; }
+        if (ctrl && lat == XK_c) {
+            if (has_sel) {
+                int a = e->sel_start < e->sel_end ? e->sel_start : e->sel_end;
+                int b = e->sel_start < e->sel_end ? e->sel_end : e->sel_start;
+                free(edit_clip); edit_clip = malloc(b - a + 1);
+                if (edit_clip) { memcpy(edit_clip, e->s + a, b - a); edit_clip[b-a] = 0; edit_clip_len = b - a; edit_xsel_owner = 1; XSetSelectionOwner(dpy, XInternAtom(dpy, "CLIPBOARD", False), mainwin, CurrentTime); }
+            } else if (e->s[0]) {
+                free(edit_clip); edit_clip = strdup(e->s); edit_clip_len = strlen(e->s); edit_xsel_owner = 1; XSetSelectionOwner(dpy, XInternAtom(dpy, "CLIPBOARD", False), mainwin, CurrentTime);
+            }
+            return 1;
+        }
+        if (ks == XK_Escape) return 0; /* let caller handle */
+        if (ks == XK_Left) {
+            if (shift) {
+                if (e->sel_start < 0) { e->sel_start = e->sel_end = e->cur; }
+                if (e->cur > 0) e->cur = u8prev(e->s, e->cur);
+                e->sel_end = e->cur;
+                if (e->sel_start == e->sel_end) { e->sel_start = e->sel_end = -1; }
+            } else {
+                if (has_sel) e->cur = e->sel_start;
+                else if (e->cur > 0) e->cur = u8prev(e->s, e->cur);
+                e->sel_start = e->sel_end = -1;
+            }
+            return 1;
+        }
+        if (ks == XK_Right) {
+            if (shift) {
+                if (e->sel_start < 0) { e->sel_start = e->sel_end = e->cur; }
+                if (e->cur < len) e->cur = u8nexti(e->s, e->cur);
+                e->sel_end = e->cur;
+                if (e->sel_start == e->sel_end) { e->sel_start = e->sel_end = -1; }
+            } else {
+                if (has_sel) e->cur = e->sel_end;
+                else if (e->cur < len) e->cur = u8nexti(e->s, e->cur);
+                e->sel_start = e->sel_end = -1;
+            }
+            return 1;
+        }
+        if (ks == XK_Home) {
+            if (shift) {
+                if (e->sel_start < 0) { e->sel_start = e->sel_end = e->cur; }
+                e->cur = 0; e->sel_end = e->cur;
+                if (e->sel_start == e->sel_end) { e->sel_start = e->sel_end = -1; }
+            } else { e->cur = 0; e->sel_start = e->sel_end = -1; }
+            return 1;
+        }
+        if (ks == XK_End) {
+            if (shift) {
+                if (e->sel_start < 0) { e->sel_start = e->sel_end = e->cur; }
+                e->cur = len; e->sel_end = e->cur;
+                if (e->sel_start == e->sel_end) { e->sel_start = e->sel_end = -1; }
+            } else { e->cur = len; e->sel_start = e->sel_end = -1; }
+            return 1;
+        }
+        return 1; /* consume other keys */
+    }
+    int has_sel = (e->sel_start >= 0 && e->sel_end >= 0 && e->sel_start != e->sel_end);
+    if (ctrl && lat == XK_a) { e->sel_start = 0; e->sel_end = len; e->cur = len; return 1; }
+    if (ctrl && lat == XK_c) {
+        if (has_sel) {
+            int a = e->sel_start < e->sel_end ? e->sel_start : e->sel_end;
+            int b = e->sel_start < e->sel_end ? e->sel_end : e->sel_start;
+            free(edit_clip); edit_clip = malloc(b - a + 1);
+            if (edit_clip) { memcpy(edit_clip, e->s + a, b - a); edit_clip[b-a] = 0; edit_clip_len = b - a; edit_xsel_owner = 1; XSetSelectionOwner(dpy, XInternAtom(dpy, "CLIPBOARD", False), mainwin, CurrentTime); }
+        } else if (e->s[0]) {
+            free(edit_clip); edit_clip = strdup(e->s); edit_clip_len = strlen(e->s); edit_xsel_owner = 1; XSetSelectionOwner(dpy, XInternAtom(dpy, "CLIPBOARD", False), mainwin, CurrentTime);
+        }
+        return 1;
+    }
+    if (ctrl && lat == XK_x) {
+        if (has_sel) {
+            snprintf(edit_undo_buf, sizeof edit_undo_buf, "%s", e->s);
+            edit_undo_valid = 1;
+            int a = e->sel_start < e->sel_end ? e->sel_start : e->sel_end;
+            int b = e->sel_start < e->sel_end ? e->sel_end : e->sel_start;
+            free(edit_clip); edit_clip = malloc(b - a + 1);
+            if (edit_clip) { memcpy(edit_clip, e->s + a, b - a); edit_clip[b-a] = 0; edit_clip_len = b - a; edit_xsel_owner = 1; XSetSelectionOwner(dpy, XInternAtom(dpy, "CLIPBOARD", False), mainwin, CurrentTime); }
+            memmove(e->s + a, e->s + b, (size_t)(len - b + 1));
+            e->cur = a;
+            e->sel_start = e->sel_end = -1;
+        }
+        return 1;
+    }
+    if (ctrl && lat == XK_v) {
+        if (edit_clip && edit_clip_len) {
+            snprintf(edit_undo_buf, sizeof edit_undo_buf, "%s", e->s);
+            edit_undo_valid = 1;
+            if (has_sel) {
+                int a = e->sel_start < e->sel_end ? e->sel_start : e->sel_end;
+            int b = e->sel_start < e->sel_end ? e->sel_end : e->sel_start;
+                memmove(e->s + a, e->s + b, (size_t)(len - b + 1));
+                e->cur = a;
+                e->sel_start = e->sel_end = -1;
+                len = (int)strlen(e->s);
+            }
+            if (len + (int)edit_clip_len < (int)sizeof(e->s) - 1) {
+                memmove(e->s + e->cur + edit_clip_len, e->s + e->cur, (size_t)(len - e->cur + 1));
+                memcpy(e->s + e->cur, edit_clip, edit_clip_len);
+                e->cur += (int)edit_clip_len;
+            }
+        }
+        return 1;
+    }
+    int shift = (st & ShiftMask) != 0;
+    if (ctrl && lat == XK_z) {
+        if (edit_undo_valid) {
+            char tmp[600];
+            snprintf(tmp, sizeof tmp, "%s", e->s);
+            snprintf(e->s, sizeof e->s, "%s", edit_undo_buf);
+            snprintf(edit_undo_buf, sizeof edit_undo_buf, "%s", tmp);
+            e->cur = (int)strlen(e->s);
+            e->sel_start = e->sel_end = -1;
+        }
+        return 1;
+    }
     if (ks == XK_BackSpace) {
-        if (e->sel) { e->s[0] = 0; e->cur = 0; e->sel = 0; }
-        else if (e->cur > 0) {
+        /* save undo */
+        snprintf(edit_undo_buf, sizeof edit_undo_buf, "%s", e->s);
+        edit_undo_valid = 1;
+        if (has_sel) {
+            int a = e->sel_start < e->sel_end ? e->sel_start : e->sel_end;
+            int b = e->sel_start < e->sel_end ? e->sel_end : e->sel_start;
+            memmove(e->s + a, e->s + b, (size_t)(len - b + 1));
+            e->cur = a;
+            e->sel_start = e->sel_end = -1;
+        } else if (e->cur > 0) {
             int p = u8prev(e->s, e->cur);
             memmove(e->s + p, e->s + e->cur, (size_t)(len - e->cur + 1));
             e->cur = p;
@@ -483,20 +629,83 @@ static int edit_key(Edit *e, KeySym ks, KeySym lat, const char *txt, int n, unsi
         return 1;
     }
     if (ks == XK_Delete || ks == XK_KP_Delete) {
-        if (e->sel) { e->s[0] = 0; e->cur = 0; e->sel = 0; }
-        else if (e->cur < len) {
+        if (has_sel) {
+            snprintf(edit_undo_buf, sizeof edit_undo_buf, "%s", e->s);
+            edit_undo_valid = 1;
+            int a = e->sel_start < e->sel_end ? e->sel_start : e->sel_end;
+            int b = e->sel_start < e->sel_end ? e->sel_end : e->sel_start;
+            memmove(e->s + a, e->s + b, (size_t)(len - b + 1));
+            e->cur = a;
+            e->sel_start = e->sel_end = -1;
+        } else if (e->cur < len) {
+            snprintf(edit_undo_buf, sizeof edit_undo_buf, "%s", e->s);
+            edit_undo_valid = 1;
             int q = u8nexti(e->s, e->cur);
             memmove(e->s + e->cur, e->s + q, (size_t)(len - q + 1));
         }
         return 1;
     }
-    if (ks == XK_Left) { e->sel = 0; e->cur = u8prev(e->s, e->cur); return 1; }
-    if (ks == XK_Right) { e->sel = 0; e->cur = u8nexti(e->s, e->cur); return 1; }
-    if (ks == XK_Home) { e->sel = 0; e->cur = 0; return 1; }
-    if (ks == XK_End) { e->sel = 0; e->cur = len; return 1; }
+    if (ks == XK_Left) {
+        if (shift) {
+            if (e->sel_start < 0) { e->sel_start = e->sel_end = e->cur; }
+            if (e->cur > 0) e->cur = u8prev(e->s, e->cur);
+            e->sel_end = e->cur;
+            if (e->sel_start == e->sel_end) { e->sel_start = e->sel_end = -1; }
+        } else {
+            if (has_sel) e->cur = e->sel_start;
+            else if (e->cur > 0) e->cur = u8prev(e->s, e->cur);
+            e->sel_start = e->sel_end = -1;
+        }
+        return 1;
+    }
+    if (ks == XK_Right) {
+        if (shift) {
+            if (e->sel_start < 0) { e->sel_start = e->sel_end = e->cur; }
+            if (e->cur < len) e->cur = u8nexti(e->s, e->cur);
+            e->sel_end = e->cur;
+            if (e->sel_start == e->sel_end) { e->sel_start = e->sel_end = -1; }
+        } else {
+            if (has_sel) e->cur = e->sel_end;
+            else if (e->cur < len) e->cur = u8nexti(e->s, e->cur);
+            e->sel_start = e->sel_end = -1;
+        }
+        return 1;
+    }
+    if (ks == XK_Home) {
+        if (shift) {
+            if (e->sel_start < 0) { e->sel_start = e->sel_end = e->cur; }
+            e->cur = 0; e->sel_end = e->cur;
+            if (e->sel_start == e->sel_end) { e->sel_start = e->sel_end = -1; }
+        } else { e->cur = 0; e->sel_start = e->sel_end = -1; }
+        return 1;
+    }
+    if (ks == XK_End) {
+        if (shift) {
+            if (e->sel_start < 0) { e->sel_start = e->sel_end = e->cur; }
+            e->cur = len; e->sel_end = e->cur;
+            if (e->sel_start == e->sel_end) { e->sel_start = e->sel_end = -1; }
+        } else { e->cur = len; e->sel_start = e->sel_end = -1; }
+        return 1;
+    }
+    if (ks == XK_Escape) return 0; /* let caller handle */
+    /* typing */
     if (n > 0 && !(st & (ControlMask | Mod1Mask)) && (unsigned char)txt[0] >= 0x20 &&
         txt[0] != 0x7f) {
-        edit_insert(e, txt, n);
+        snprintf(edit_undo_buf, sizeof edit_undo_buf, "%s", e->s);
+        edit_undo_valid = 1;
+        if (e->sel_start >= 0 && e->sel_end > e->sel_start) {
+            int a = e->sel_start < e->sel_end ? e->sel_start : e->sel_end;
+            int b = e->sel_start < e->sel_end ? e->sel_end : e->sel_start;
+            memmove(e->s + a, e->s + b, (size_t)(len - b + 1));
+            e->cur = a;
+            e->sel_start = e->sel_end = -1;
+            len = (int)strlen(e->s);
+        }
+        if (len + n < (int)sizeof(e->s) - 1) {
+            memmove(e->s + e->cur + n, e->s + e->cur, (size_t)(len - e->cur + 1));
+            memcpy(e->s + e->cur, txt, (size_t)n);
+            e->cur += n;
+        }
         return 1;
     }
     return 0;
@@ -509,7 +718,8 @@ static void edit_click(Edit *e, int relx) {
         if (!e->s[i]) break;
     }
     e->cur = best;
-    e->sel = 0;
+    e->sel_start = e->sel_end = -1;
+    edit_drag_anchor = best;
 }
 static int cursor_blink_visible = 1;
 static void edit_draw(Drawable d, int x, int y, int w, int h, Edit *e, int focused) {
@@ -521,9 +731,15 @@ static void edit_draw(Drawable d, int x, int y, int w, int h, Edit *e, int focus
     if (e->off > 0 && tw - e->off < avail) e->off = tw > avail ? tw - avail : 0;
     XRectangle r = {(short)(x + 3), (short)(y + 1), (unsigned short)(w - 6), (unsigned short)(h - 2)};
     XSetClipRectangles(dpy, gc, 0, 0, &r, 1, Unsorted);
-    if (e->sel && e->s[0]) fill(d, x + 6 - e->off, y + 4, tw, h - 8, C_SEL);
+    if (e->sel_start >= 0 && e->sel_end >= 0 && e->sel_start != e->sel_end && e->s[0]) {
+        int a = e->sel_start < e->sel_end ? e->sel_start : e->sel_end;
+        int b = e->sel_start < e->sel_end ? e->sel_end : e->sel_start;
+        int x0 = x + 6 - e->off + text_wn(e->s, a);
+        int x1 = x + 6 - e->off + text_wn(e->s, b);
+        if (x1 > x0) fill(d, x0, y + 4, x1 - x0, h - 8, C_SEL);
+    }
     draw_text(d, x + 6 - e->off, y + h / 2, e->s, C_TEXT);
-    if (focused && !e->sel && cursor_blink_visible) fill(d, x + 6 - e->off + cx, y + 4, 1, h - 8, C_TEXT);
+    if (focused && cursor_blink_visible) fill(d, x + 6 - e->off + cx, y + 4, 2, h - 8, 0xffffff);
     XSetClipMask(dpy, gc, None);
 }
 
@@ -628,7 +844,7 @@ static int hover_btn = -1;
 static int drag_sb;
 
 static Edit pathed;
-static int edit_active;
+
 
 static char msg[300];
 static long t_msg;
@@ -1814,7 +2030,7 @@ static void extract_to_prompt(void) {
     Edit e;
     memset(&e, 0, sizeof e);
     edit_set(&e, home_dir());
-    e.sel = 1;
+    e.sel_start = 0; e.sel_end = (int)strlen(e.s); e.cur = (int)strlen(e.s);
     if (!ask("Extract to", "Destination:", &e, 1)) return;
     if (e.s[0]) extract_to(e.s);
 }
@@ -2179,7 +2395,7 @@ static void arc_extract_to_prompt(void) {
     Edit e;
     memset(&e, 0, sizeof e);
     edit_set(&e, home_dir());
-    e.sel = 1;
+    e.sel_start = 0; e.sel_end = (int)strlen(e.s); e.cur = (int)strlen(e.s);
     if (!ask("Extract to", "Destination:", &e, 1)) return;
     if (e.s[0]) arc_extract_to(e.s);
 }
@@ -3335,7 +3551,7 @@ static void text_save_as_prompt(void) {
     Edit e;
     memset(&e, 0, sizeof e);
     edit_set(&e, base_of(text_path));
-    e.sel = 1;
+    e.sel_start = 0; e.sel_end = (int)strlen(e.s); e.cur = (int)strlen(e.s);
     if (!ask("Save as", "Name:", &e, 1)) return;
     if (e.s[0]) text_save_as(e.s);
 }
@@ -3485,7 +3701,7 @@ static void text_key(XKeyEvent *ke) {
             }
             search_active = 1;
             if (!search_ed.s[0]) edit_set(&search_ed, "");
-            search_ed.sel = 0;
+            search_ed.sel_start = search_ed.sel_end = -1;
             search_ed.cur = (int)strlen(search_ed.s);
             cursor_blink_visible = 1;
             cursor_blink_last = now_ms();
@@ -4413,7 +4629,7 @@ static void places_menu(int x, int y) {
     MItem m[24];
     int n = 0;
     m[n++] = (MItem){"Home", NULL, G_HOME, 1};
-    m[n++] = (MItem){"Computer", NULL, G_ROOT, 1};
+    m[n++] = (MItem){"/", NULL, G_ROOT, 1};
     m[n++] = (MItem){"Trash", NULL, G_TRASH, 1};
     if (ndrives) m[n++] = (MItem){"", NULL, -1, 0};
     for (int i = 0; i < ndrives && i < 8; i++) {
@@ -4474,8 +4690,8 @@ static void main_key(XKeyEvent *ke) {
     unsigned st = ke->state;
     int ctrl = (st & ControlMask) != 0, alt = (st & Mod1Mask) != 0, shift = (st & ShiftMask) != 0;
     if (edit_active) {
-        if (ks == XK_Return || ks == XK_KP_Enter) path_go();
-        else if (ks == XK_Escape) edit_active = 0;
+        if (ks == XK_Return || ks == XK_KP_Enter) { if (edit_readonly) { edit_active = 0; pathed.sel_start = pathed.sel_end = -1; } else path_go(); }
+        else if (ks == XK_Escape) { edit_active = 0; pathed.sel_start = pathed.sel_end = -1; }
         else edit_key(&pathed, ks, lat, b, n, st);
         dirty = 1;
         return;
@@ -4522,7 +4738,7 @@ static void main_key(XKeyEvent *ke) {
             last_op_clear();
             return;
         case XK_h: show_hidden = !show_hidden; reload(); return;
-        case XK_l: if (in_archive) return; edit_active = 1; edit_set(&pathed, cwd); return;
+        case XK_l: edit_active = 1; edit_set(&pathed, cwd); edit_readonly = in_archive || text_mode; pathed.sel_start = 0; pathed.sel_end = (int)strlen(pathed.s); pathed.cur = pathed.sel_end; cursor_blink_visible = 1; cursor_blink_last = now_ms(); edit_drag_anchor = -1; return;
         case XK_m:
             if (shift) open_context_menu_key(); else open_places_menu();
             return;
@@ -4713,6 +4929,12 @@ static void main_button(XButtonEvent *be) {
             if (x >= 6 + 96 && x < 6 + 96 + 28 && y >= 4 && y < TB_H - 5) {
                 text_close(); dirty = 1; return;
             }
+            int px = 6 + NBTN * 32 + 6;
+            if (x >= px) {
+                if (!edit_active) { edit_active = 1; edit_set(&pathed, text_path); edit_readonly = 1; pathed.sel_start = 0; pathed.sel_end = (int)strlen(pathed.s); pathed.cur = pathed.sel_end; cursor_blink_visible = 1; cursor_blink_last = now_ms(); }
+                else edit_click(&pathed, x - px);
+                dirty = 1;
+            }
             return;
         }
         /* status bar: search + icons */
@@ -4730,7 +4952,7 @@ static void main_button(XButtonEvent *be) {
                 }
                 search_active = 1;
                 if (!search_ed.s[0]) edit_set(&search_ed, "");
-                search_ed.sel = 0;
+                search_ed.sel_start = search_ed.sel_end = -1;
                 search_ed.cur = (int)strlen(search_ed.s);
                 cursor_blink_visible = 1;
                 cursor_blink_last = now_ms();
@@ -4794,8 +5016,8 @@ static void main_button(XButtonEvent *be) {
                 else go_up();
                 return;
             }
-        if (x >= px && !in_archive) {
-            if (!edit_active) { edit_active = 1; edit_set(&pathed, cwd); }
+        if (x >= px) {
+            if (!edit_active) { edit_active = 1; edit_set(&pathed, cwd); edit_readonly = in_archive || text_mode; pathed.sel_start = 0; pathed.sel_end = (int)strlen(pathed.s); pathed.cur = pathed.sel_end; cursor_blink_visible = 1; cursor_blink_last = now_ms(); }
             else edit_click(&pathed, x - px);
             dirty = 1;
         }
@@ -4845,6 +5067,14 @@ static void handle_event(XEvent *ev) {
             else quit_flag = 1;
         }
         break;
+    case SelectionClear: {
+        if (ev->xselectionclear.selection == XA_PRIMARY ||
+            ev->xselectionclear.selection == XInternAtom(dpy, "CLIPBOARD", False)) {
+            text_xsel_owner = 0;
+            edit_xsel_owner = 0;
+        }
+        break;
+    }
     case SelectionRequest: {
         XSelectionRequestEvent *sr = &ev->xselectionrequest;
         XEvent resp;
@@ -4860,6 +5090,12 @@ static void handle_event(XEvent *ev) {
             if (sr->target == XA_STRING || sr->target == XInternAtom(dpy, "UTF8_STRING", False)) {
                 XChangeProperty(dpy, sr->requestor, sr->property, sr->target, 8, PropModeReplace,
                                 (unsigned char *)text_clip, (int)text_clip_len);
+                resp.xselection.property = sr->property;
+            }
+        } else if (edit_xsel_owner && edit_clip && edit_clip_len) {
+            if (sr->target == XA_STRING || sr->target == XInternAtom(dpy, "UTF8_STRING", False)) {
+                XChangeProperty(dpy, sr->requestor, sr->property, sr->target, 8, PropModeReplace,
+                                (unsigned char *)edit_clip, (int)edit_clip_len);
                 resp.xselection.property = sr->property;
             }
         }
@@ -4889,9 +5125,32 @@ static void handle_event(XEvent *ev) {
         break;
     case ButtonRelease:
         drag_sb = 0;
+        edit_drag_anchor = -1;
         break;
     case MotionNotify: {
         if (modal) break;
+        if (!text_mode && edit_active && (ev->xmotion.state & Button1Mask)) {
+            int px = 6 + NBTN * 32 + 6;
+            int x = ev->xmotion.x;
+            if (x >= px) {
+                /* drag selection in edit field */
+                Edit *e = &pathed;
+                int relx = x - px;
+                int cx = relx + e->off - 6, best = 0, bd = 1 << 30;
+                for (int i = 0;; i = u8nexti(e->s, i)) {
+                    int d = abs(text_wn(e->s, i) - cx);
+                    if (d < bd) { bd = d; best = i; }
+                    if (!e->s[i]) break;
+                }
+                if (edit_drag_anchor < 0) edit_drag_anchor = e->cur;
+                e->cur = best;
+                e->sel_start = edit_drag_anchor < best ? edit_drag_anchor : best;
+                e->sel_end = edit_drag_anchor < best ? best : edit_drag_anchor;
+                if (e->sel_start == e->sel_end) { e->sel_start = e->sel_end = -1; }
+                dirty = 1;
+            }
+            break;
+        }
         if (text_mode) {
             if (ev->xmotion.state & Button1Mask) {
                 size_t pos; text_byte_at_xy(ev->xmotion.x, ev->xmotion.y, &pos);
@@ -4957,6 +5216,7 @@ static void main_iter(int max_wait) {
     if (msg[0] && t_msg > now && t_msg < next) next = t_msg;
     if (t_type > now && t_type < next) next = t_type;
     if (text_mode && hover_sb_clear_at > now && hover_sb_clear_at < next) next = hover_sb_clear_at;
+    if ((text_mode || edit_active) && cursor_blink_last + 500 > now && cursor_blink_last + 500 < next) next = cursor_blink_last + 500;
     int timeout = (int)(next - now);
     if (timeout < 0) timeout = 0;
     if (dirty && !pm.win && !dlg.win) draw_main();
@@ -4971,7 +5231,7 @@ static void main_iter(int max_wait) {
     long nowm = now_ms();
     if (nowm - last_mounts > 2000) { last_mounts = nowm; update_drives(); }
 
-    if (text_mode) {
+    if (text_mode || edit_active) {
         long nowc = now_ms();
         if (nowc - cursor_blink_last > 500) {
             cursor_blink_last = nowc;
