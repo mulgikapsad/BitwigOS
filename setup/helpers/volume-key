@@ -1,0 +1,13 @@
+#!/bin/sh
+# volume-key up|down|mute — меняет громкость устройства вывода по умолчанию
+# и будит панель (SIGUSR1), чтобы значение обновилось сразу.
+case "$1" in
+  up)   wpctl set-mute @DEFAULT_AUDIO_SINK@ 0
+        wpctl set-volume -l 1.0 @DEFAULT_AUDIO_SINK@ 5%+ ;;
+  down) wpctl set-volume @DEFAULT_AUDIO_SINK@ 5%- ;;
+  mute) wpctl set-mute @DEFAULT_AUDIO_SINK@ toggle ;;
+  *)    echo "Использование: $0 up|down|mute" >&2; exit 2 ;;
+esac
+pidfile="${XDG_RUNTIME_DIR:-/tmp}/xpanel-$(id -u).pid"
+if [ -r "$pidfile" ]; then kill -USR1 "$(cat "$pidfile")" 2>/dev/null; fi
+exit 0

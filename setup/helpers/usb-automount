@@ -1,0 +1,46 @@
+#!/bin/sh
+# usb-automount add|remove <имя устройства, например sdb1>
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+OWNER_USER=__OWNER__
+action="$1"
+name="$2"
+dev="/dev/$name"
+log() { logger -t usb-automount -- "$*" 2>/dev/null; }
+
+case "$action" in
+add)
+    fstype="$(blkid -o value -s TYPE "$dev" 2>/dev/null)"
+    [ -n "$fstype" ] || exit 0
+    case "$fstype" in
+        swap|crypto_LUKS|LVM2_member|linux_raid_member|zfs_member) exit 0 ;;
+    esac
+    if grep -q "^$dev " /proc/mounts; then exit 0; fi
+    label="$(blkid -o value -s LABEL "$dev" 2>/dev/null)"
+    [ -n "$label" ] || label="$(blkid -o value -s UUID "$dev" 2>/dev/null)"
+    [ -n "$label" ] || label="$name"
+    dirname="$(printf '%s' "$label" | tr -d '\001-\037' | tr '/ ' '__' | sed 's/^\.*//')"
+    [ -n "$dirname" ] || dirname="$name"
+    mp="/media/$dirname"
+    if grep -q " $mp " /proc/mounts; then mp="/media/$dirname-$name"; fi
+    own=""
+    opts=""
+    case "$fstype" in
+        vfat|msdos) own="--owner=$OWNER_USER"; opts="flush,fmask=0133,dmask=0022" ;;
+        exfat|ntfs|ntfs3) own="--owner=$OWNER_USER"; opts="fmask=0133,dmask=0022" ;;
+        udf|iso9660) own="--owner=$OWNER_USER" ;;
+    esac
+    if [ -n "$opts" ]; then
+        systemd-mount --no-block --collect $own -o "$opts" "$dev" "$mp"
+    else
+        systemd-mount --no-block --collect $own "$dev" "$mp"
+    fi
+    log "$dev ($fstype) -> $mp"
+    ;;
+remove)
+    mp="$(awk -v d="$dev" '$1==d && index($2,"/media/")==1 {print $2}' /proc/mounts | head -n 1)"
+    [ -n "$mp" ] || exit 0
+    systemd-mount --umount "$mp" >/dev/null 2>&1
+    log "$dev извлечено, размонтировано $mp"
+    ;;
+esac
+exit 0

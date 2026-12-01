@@ -1,0 +1,26 @@
+#!/bin/sh
+# usb-eject /media/<имя>: размонтирует все разделы этой USB-флешки и отключает её.
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+mp="$1"
+case "$mp" in /media/?*) ;; *) echo "Not a mount point under /media" >&2; exit 1 ;; esac
+case "$mp" in */../*|*/..) echo "Bad path" >&2; exit 1 ;; esac
+dev="$(awk -v m="$mp" '$2==m {d=$1} END{print d}' /proc/mounts)"
+case "$dev" in /dev/*) ;; *) echo "Not mounted" >&2; exit 1 ;; esac
+base="${dev#/dev/}"
+sys="$(readlink -f "/sys/class/block/$base")"
+[ -d "$sys" ] || { echo "Unknown device" >&2; exit 1; }
+if [ -f "$sys/partition" ]; then disk="$(basename "$(dirname "$sys")")"; else disk="$base"; fi
+case "$(readlink -f "/sys/class/block/$disk")" in
+    */usb[0-9]*/*) ;;
+    *) echo "Not a USB device" >&2; exit 1 ;;
+esac
+sync
+for d in $(awk -v disk="/dev/$disk" '$1==disk || $1 ~ "^" disk "[0-9]+$" {print $1}' /proc/mounts | sort -u); do
+    for m in $(awk -v d="$d" '$1==d {print $2}' /proc/mounts); do
+        umount "$m" || { echo "Cannot unmount $m (files in use?)" >&2; exit 1; }
+        case "$m" in /media/?*) rmdir "$m" 2>/dev/null ;; esac
+    done
+done
+sync
+if [ -w "/sys/block/$disk/device/delete" ]; then echo 1 > "/sys/block/$disk/device/delete"; fi
+exit 0

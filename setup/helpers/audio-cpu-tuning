@@ -1,0 +1,8 @@
+#!/bin/sh
+# Режим процессора и отключение автоприостановки USB для низкой задержки.
+GOV=__GOV__
+for f in /sys/devices/system/cpu/cpu*/cpufreq/scaling_governor; do
+  [ -w "$f" ] && echo "$GOV" > "$f"
+done
+[ -w /sys/module/usbcore/parameters/autosuspend ] && echo -1 > /sys/module/usbcore/parameters/autosuspend
+exit 0

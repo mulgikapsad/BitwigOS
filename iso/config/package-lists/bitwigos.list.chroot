@@ -1,0 +1,26 @@
+# Базовые пакеты для BitwigOS live-ISO (Debian stable)
+xserver-xorg-core
+xserver-xorg-input-libinput
+xinit
+x11-xserver-utils
+libgl1-mesa-dri
+xterm
+xfonts-base
+fonts-dejavu-core
+dbus-user-session
+dbus-x11
+libpam-systemd
+xdg-utils
+wpasupplicant
+alsa-utils
+usbutils
+pipewire
+pipewire-audio
+pipewire-alsa
+pipewire-pulse
+pipewire-jack
+wireplumber
+rtkit
+sudo
+less
+nano

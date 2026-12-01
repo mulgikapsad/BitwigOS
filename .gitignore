@@ -1,0 +1,12 @@
+# build artifacts
+bin/
+components/*/*.deb
+components/*/xfiles
+components/*/xpanel
+components/*/xwm
+# backups
+backups/
+# archive (original drafts) optional
+# archive/
+# os
+.DS_Store
