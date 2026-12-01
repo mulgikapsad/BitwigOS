@@ -7,20 +7,20 @@
 
 Минимальный дистрибутив Linux для работы со звуком и живых выступлений на базе
 Bitwig Studio. Основа — Debian stable (netinst, без десктопа). Цель — суперлёгкая
-система без лишних компонентов: только Xorg, лёгкий WM, PipeWire, USB audio/MIDI
+система без лишних компонентов: только Xorg, Openbox, PipeWire, USB audio/MIDI
 и набор своих минималистичных утилит.
 
 ## Состав
 
 - **xpanel** — панель на Xlib: яркость, громкость, Wi-Fi, батарея, флешки
-- **xfiles** — файловый менеджер на Xlib (без тулкитов), с архивами
+- **xfiles** — файловый менеджер на Xlib (без тулкитов), со встроенным текстовым редактором и архивами
 - **setup.sh** — установщик/настройщик поверх чистого Debian (WM: Openbox)
 
 ## Сборка компонентов
 
 На Debian/Ubuntu/Fedora (нужны `build-essential`/`gcc`, `libx11-dev`):
 
-    make            # собрать xwm, xpanel, xfiles
+    make            # собрать xpanel и xfiles
     make clean      # очистить
 
 Результат — `.deb` в `components/*/`. На хостах без `dpkg-deb` (например Fedora)
@@ -36,7 +36,7 @@ Bitwig Studio. Основа — Debian stable (netinst, без десктопа)
 
    или с переменными:
 
-       sudo WM=openbox AUTOSTART_BITWIG=1 bash setup.sh ./bitwig.deb
+       sudo AUTOSTART_BITWIG=1 bash setup.sh ./bitwig.deb
 
 4. Перезагрузитесь.
 
@@ -54,7 +54,7 @@ Bitwig Studio. Основа — Debian stable (netinst, без десктопа)
 
 ## Структура
 
-    components/   исходники и сборка xwm, xpanel, xfiles
+    components/   исходники и сборка xpanel, xfiles
     setup/        setup.sh и модули/хелперы
     docs/         документация
     iso/          конфигурация live-build для сборки ISO (запускается на Debian)
@@ -70,4 +70,4 @@ Bitwig Studio. Основа — Debian stable (netinst, без десктопа)
 
 ## Лицензия
 
-Локальный проект. Компоненты на Xlib, без внешних тулкитов.
+MIT. Компоненты на Xlib, без внешних тулкитов.
