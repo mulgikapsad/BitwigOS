@@ -1,30 +1,30 @@
 #!/usr/bin/env bash
-# Минимальный Debian для Bitwig Studio: Xorg + Openbox + PipeWire + USB audio/MIDI.
-# Автовход на tty1 -> startx -> Openbox. Запускается на чистом Debian 13 (trixie).
+# Минимальная система для Bitwig Studio на чистом Debian 13 (trixie):
+# Xorg + Openbox + PipeWire + USB-аудио/MIDI, автовход на tty1 -> startx.
+# Из пользовательских программ только свои: xpanel (панель) и xfiles
+# (файловый менеджер с просмотром архивов, текстовым редактором и т. д.), плюс xterm.
 #
 # Использование:
-#   sudo bash setup.sh
+#   sudo bash setup.sh [путь/к/bitwig.deb]
 #
-# Рядом со скриптом должны лежать (оба необязательны):
-#   bitwig.deb        установщик Bitwig Studio
-#   xpanel_*.deb      панель (собирается build-deb.sh)
-#   xfiles_*.deb      файловый менеджер (обязателен)
-#
-# Можно указать другой файл Bitwig явно: sudo bash setup.sh /путь/к/файлу.deb
-#
-# Панель из xpanel_*.deb ставится в систему (/usr/bin/xpanel) и
-# запускается при входе. Файловый менеджер из xfiles_*.deb ставится в
-# /usr/bin/xfiles.
+# Рядом со скриптом должны лежать:
+#   xpanel_*.deb    панель (обязателен)
+#   xfiles_*.deb    файловый менеджер (обязателен)
+#   bitwig.deb      установщик Bitwig Studio (необязателен; можно указать путь аргументом)
+# Если файлов xpanel/xfiles несколько, берётся самый новый по номеру версии.
 #
 # Переменные окружения (необязательно):
 #   TARGET_USER=имя        пользователь для автовхода (по умолчанию тот, кто вызвал sudo)
-#   AUTOSTART_BITWIG=1     запускать Bitwig автоматически (по умолчанию запускается только xterm)
+#   AUTOSTART_BITWIG=1     запускать Bitwig при входе (по умолчанию только xpanel и xterm)
 #   CPU_GOVERNOR=имя       режим процессора (по умолчанию performance)
 #   FIRMWARE_PKGS="..."    пакеты прошивок (по умолчанию для Lenovo IdeaPad 110S)
 #
-# Скрипт можно запускать повторно, он не дублирует свои настройки.
+# Скрипт можно запускать повторно: настройки не дублируются, прежние
+# конфигурационные файлы сохраняются рядом с суффиксом .bitwig-backup.
 
 set -euo pipefail
+
+trap 'echo "ОШИБКА: скрипт остановлен на строке $LINENO." >&2' ERR
 
 if [[ $EUID -ne 0 ]]; then
   echo "Запустите через sudo: sudo bash $0" >&2
@@ -56,25 +56,43 @@ if [[ -n "$BITWIG_DEB" && ! -f "$BITWIG_DEB" ]]; then
 fi
 [[ -n "$BITWIG_DEB" ]] && BITWIG_DEB="$(readlink -f "$BITWIG_DEB")"
 
+# Самый новый пакет по маске (например xpanel_*.deb) рядом со скриптом
+latest_deb() {
+  local f
+  f="$(ls -1 "$SCRIPT_DIR"/$1 2>/dev/null | sort -V | tail -n1 || true)"
+  printf '%s' "$f"
+}
+PANEL_DEB="$(latest_deb 'xpanel_*.deb')"
+FM_DEB="$(latest_deb 'xfiles_*.deb')"
+[[ -n "$PANEL_DEB" ]] || { echo "Не найден xpanel_*.deb рядом со скриптом." >&2; exit 1; }
+[[ -n "$FM_DEB" ]]    || { echo "Не найден xfiles_*.deb рядом со скриптом." >&2; exit 1; }
+
 export DEBIAN_FRONTEND=noninteractive
 APT=(apt-get install -y --no-install-recommends)
 
-echo "==> [1/7] Обновление списков пакетов"
+echo "==> [1/9] Обновление списков пакетов"
 apt-get update
 
-echo "==> [1b/7] Прошивки (non-free-firmware)"
-# Подключаем раздел non-free-firmware, если он ещё не подключён.
-if ! grep -rqs "non-free-firmware" /etc/apt/sources.list /etc/apt/sources.list.d/ 2>/dev/null; then
+echo "==> [2/9] Дополнительные разделы репозитория (non-free-firmware, non-free)"
+# Нужны: non-free-firmware (прошивки) и non-free (7zip-rar для распаковки RAR).
+# Разделы добавляются только в записи Debian (и в формате .sources, и в sources.list).
+SRC_CHANGED=0
+for comp in non-free-firmware non-free; do
   for f in /etc/apt/sources.list.d/*.sources; do
-    if [[ -f "$f" ]]; then
-      sed -i '/^Components:/{/non-free-firmware/!s/main/main non-free-firmware/}' "$f"
+    [[ -f "$f" ]] && grep -qi 'debian' "$f" || continue
+    if grep -E '^Components:' "$f" | grep -Evq "(^|[[:space:]])$comp([[:space:]]|$)"; then
+      sed -i -E "/^Components:/{/(^|[[:space:]])$comp([[:space:]]|\$)/!s/\$/ $comp/}" "$f"
+      SRC_CHANGED=1
     fi
   done
-  if [[ -f /etc/apt/sources.list ]]; then
-    sed -i '/^deb /{/non-free-firmware/!s/ main/ main non-free-firmware/}' /etc/apt/sources.list
+  if [[ -f /etc/apt/sources.list ]] && grep -Eq '^deb .*debian' /etc/apt/sources.list; then
+    if grep -E '^deb .*debian' /etc/apt/sources.list | grep -Evq "[[:space:]]$comp([[:space:]]|\$)"; then
+      sed -i -E "/^deb .*debian/{/[[:space:]]$comp([[:space:]]|\$)/!s/ main/ main $comp/}" /etc/apt/sources.list
+      SRC_CHANGED=1
+    fi
   fi
-  apt-get update
-fi
+done
+[[ $SRC_CHANGED -eq 0 ]] || apt-get update
 
 # Прошивки и микрокод только под Lenovo IdeaPad 110S (Celeron N3060, Intel HD 400,
 # Wi-Fi Realtek RTL8821AE):
@@ -87,7 +105,7 @@ for pkg in $FIRMWARE_PKGS; do
   "${APT[@]}" "$pkg" || echo "    (пакет $pkg не установился, пропускаю)"
 done
 
-echo "==> [2/7] Графика: Xorg + Openbox"
+echo "==> [3/9] Графика: Xorg + Openbox + утилиты для xfiles"
 "${APT[@]}" \
   xserver-xorg-core xserver-xorg-input-libinput xinit x11-xserver-utils \
   libgl1-mesa-dri openbox xterm \
@@ -95,13 +113,13 @@ echo "==> [2/7] Графика: Xorg + Openbox"
   fonts-dejavu-core xfonts-base xdg-utils \
   ntfs-3g sudo
 
-# Утилиты, которые вызывает xfiles для архивов (отдельных программ для
-# пользователя нет). Ставятся по одной: если какого-то пакета нет
-# в репозитории, скрипт не падает, а пропускает его.
+# Утилиты, которые вызывает xfiles: архивы (zip, 7z, tar, ar из binutils).
+# В Debian 13 команду 7z даёт пакет 7zip (он же заменяет p7zip-full).
+# Распаковка RAR: плагин 7zip-rar из раздела non-free (если не поставится, RAR
+# просто не будет открываться, остальные архивы работают).
 echo "    Утилиты для архивов в xfiles"
-for pkg in zip unzip p7zip-full 7zip tar binutils; do
-  "${APT[@]}" "$pkg" || echo "    (пакет $pkg не установился, пропускаю)"
-done
+"${APT[@]}" zip unzip 7zip tar binutils
+"${APT[@]}" 7zip-rar || echo "    (7zip-rar не установился: RAR-архивы открываться не будут)"
 
 # Библиотеки, которые часто требуются VST3/VST2/CLAP-плагинам (JUCE и др.).
 # GTK и WebKit намеренно не ставятся. Недоступные пакеты пропускаются.
@@ -114,9 +132,9 @@ for pkg in libasound2t64 libcurl4t64 libssl3t64 libfreetype6 libfontconfig1 \
   "${APT[@]}" "$pkg" || echo "    (пакет $pkg не установился, пропускаю)"
 done
 
-echo "==> [2b/7] Сеть и панель: wpa_supplicant (wpa-roam) + xpanel"
+echo "==> [4/9] Сеть (wpa_supplicant) и программы xpanel + xfiles"
 # Wi-Fi управляется только через wpa_cli (NetworkManager не ставится).
-"${APT[@]}" wpasupplicant || echo "    (wpasupplicant не установился, пропускаю)"
+"${APT[@]}" wpasupplicant
 getent group netdev >/dev/null || groupadd -r netdev
 
 # Wi-Fi: установщик Debian пишет в /etc/network/interfaces строки wpa-ssid/wpa-psk.
@@ -241,28 +259,13 @@ if ! command -v dhclient >/dev/null && ! command -v dhcpcd >/dev/null && ! comma
   echo "    ВНИМАНИЕ: DHCP-клиент не найден, адрес по Wi-Fi может не выдаваться."
 fi
 
-# Готовый пакет панели ищем рядом со скриптом. apt сам подтянет его зависимости.
-PANEL_DEB="$(ls -1 "$SCRIPT_DIR"/xpanel_*.deb 2>/dev/null | sort -V | tail -n1 || true)"
-if [[ -n "$PANEL_DEB" ]]; then
-  echo "    Устанавливаю панель: $PANEL_DEB"
-  apt-get install -y --no-install-recommends --reinstall "$PANEL_DEB" \
-    || echo "    (панель не установилась, пропускаю)"
-else
-  echo "    xpanel_*.deb рядом со скриптом не найден, панель не ставится."
-fi
+# Свои программы: панель и файловый менеджер (apt подтянет их зависимости).
+echo "    Устанавливаю: $PANEL_DEB"
+apt-get install -y --no-install-recommends --reinstall "$PANEL_DEB"
+echo "    Устанавливаю: $FM_DEB"
+apt-get install -y --no-install-recommends --reinstall "$FM_DEB"
 
-# Файловый менеджер xfiles (Xlib, без зависимостей) — тоже готовым пакетом рядом со скриптом.
-FM_DEB="$(ls -1 "$SCRIPT_DIR"/xfiles_*.deb 2>/dev/null | sort -V | tail -n1 || true)"
-if [[ -n "$FM_DEB" ]]; then
-  echo "    Устанавливаю файловый менеджер: $FM_DEB"
-  apt-get install -y --no-install-recommends --reinstall "$FM_DEB" \
-    || { echo "ОШИБКА: xfiles не установился." >&2; exit 1; }
-else
-  echo "ОШИБКА: xfiles_*.deb рядом со скриптом не найден (файловый менеджер обязателен)." >&2
-  exit 1
-fi
-
-echo "==> [3/7] Звук: PipeWire + USB-аудио и MIDI"
+echo "==> [5/9] Звук: PipeWire + USB-аудио и MIDI"
 # USB-аудио и USB-MIDI обслуживает ядро (snd-usb-audio), отдельные драйверы не нужны.
 # alsa-utils: aconnect, amidi, aplay. usbutils: lsusb.
 "${APT[@]}" \
@@ -289,7 +292,6 @@ if [ -r "$pidfile" ]; then kill -USR1 "$(cat "$pidfile")" 2>/dev/null; fi
 exit 0
 EOF_VOL
 chmod 755 /usr/local/bin/volume-key
-rm -f /usr/local/bin/sound-ctl   # старый помощник для пунктов меню, больше не нужен
 
 # Автопереключение звука: USB-звуковые карты получают приоритет выше встроенной.
 # Подключили USB-карту: звук идёт через неё; отключили: возвращается на встроенную.
@@ -313,7 +315,7 @@ monitor.alsa.rules = [
 ]
 EOF
 
-echo "==> [4/7] Права реального времени и настройки для аудио (пользователь $TARGET_USER)"
+echo "==> [6/9] Права, USB-флешки и настройки низкой задержки (пользователь $TARGET_USER)"
 adduser "$TARGET_USER" audio >/dev/null
 # video: регулировка яркости из панели без sudo (панель пишет в sysfs напрямую)
 adduser "$TARGET_USER" video >/dev/null
@@ -491,7 +493,7 @@ else
   echo "    GRUB не найден, параметры загрузки пропущены."
 fi
 
-echo "==> [5/7] Гостевые дополнения (только в виртуальной машине)"
+echo "==> [7/9] Гостевые дополнения (только в виртуальной машине)"
 VIRT="$(systemd-detect-virt 2>/dev/null || true)"
 IN_VM=0
 if [[ -n "$VIRT" && "$VIRT" != "none" ]]; then
@@ -500,7 +502,7 @@ if [[ -n "$VIRT" && "$VIRT" != "none" ]]; then
   "${APT[@]}" spice-vdagent || echo "    (spice-vdagent не установился, пропускаю)"
 fi
 
-echo "==> [6/7] Автовход на tty1 и автозапуск X"
+echo "==> [8/9] Автовход на tty1, автозапуск X, настройка Openbox"
 mkdir -p /etc/systemd/system/getty@tty1.service.d
 cat > /etc/systemd/system/getty@tty1.service.d/autologin.conf <<EOF
 [Service]
@@ -553,10 +555,7 @@ mkdir -p "$USER_HOME/.config/openbox"
   if [[ $IN_VM -eq 1 ]]; then
     echo "spice-vdagent &"
   fi
-  # Панель xpanel (пакет xpanel, /usr/bin), если она установлена.
-  if command -v xpanel >/dev/null; then
-    echo "xpanel &"
-  fi
+  echo "xpanel &"
   echo "xterm -maximized &"
   if [[ "${AUTOSTART_BITWIG:-0}" == "1" ]]; then
     echo "bitwig-studio &"
@@ -690,9 +689,8 @@ if [[ -f "$RC" ]]; then
   # без анимации сворачивания, один рабочий стол (без всплывающей подсказки при смене)
   perl -0pi -e 's|(<theme>\s*<name>)[^<]*(</name>)|${1}xtheme${2}|; s|<titleLayout>[^<]*</titleLayout>|<titleLayout>LSC</titleLayout>|; s|(<animateIconify>)[^<]*(</animateIconify>)|${1}no${2}|; s|(<desktops>.*?<number>)[^<]*(</number>)|${1}1${2}|s; s|(<popupTime>)[^<]*(</popupTime>)|${1}0${2}|' "$RC"
   # Клавиша Win поднимает панель поверх окон; Alt-Tab показывает переключатель
-  # окон панели (список без иконок, тонкая белая рамка). Без xpanel стандартный
-  # Alt-Tab Openbox остаётся как есть.
-  if command -v xpanel >/dev/null && ! grep -q 'xpanel --switch' "$RC"; then
+  # окон панели (xpanel --switch).
+  if ! grep -q 'xpanel --switch' "$RC"; then
     perl -0pi -e 's|<keybind key="A-Tab">.*?</keybind>|<keybind key="A-Tab"><action name="Execute"><command>xpanel --switch</command></action></keybind>|s; s|<keybind key="A-S-Tab">.*?</keybind>|<keybind key="A-S-Tab"><action name="Execute"><command>xpanel --switch-back</command></action></keybind>|s' "$RC"
     KEYS='    <keybind key="Super_L"><action name="Execute"><command>xpanel --toggle</command></action></keybind>
     <keybind key="Super_R"><action name="Execute"><command>xpanel --toggle</command></action></keybind>'
@@ -705,8 +703,9 @@ chown "$TARGET_USER":"$TARGET_USER" "$USER_HOME/.profile" "$USER_HOME/.xinitrc"
 chown "$TARGET_USER":"$TARGET_USER" "$USER_HOME/.config"
 chown -R "$TARGET_USER":"$TARGET_USER" "$USER_HOME/.config/openbox"
 
-echo "==> [7/7] Bitwig Studio"
-# Установщик Bitwig (в том числе 6.1.x) требует 32-битные библиотеки (:i386)
+echo "==> [9/9] Bitwig Studio"
+# Установщик Bitwig (в том числе 6.1.x) требует 32-битные библиотеки (:i386);
+# архитектура добавляется всегда
 dpkg --add-architecture i386
 apt-get update
 
