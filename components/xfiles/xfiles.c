@@ -42,7 +42,8 @@
 #define NBTN 4
 
 #define HIST_CAP 32   /* max remembered folders, allocated on demand */
-#define JQ_CAP 32     /* max queued cp/mv/rm jobs */
+#define JQ_CAP 128    /* max queued cp/mv/rm jobs */
+#define JOB_ARGS 64   /* max argv entries per job (archive batches need many) */
 
 #define C_BG 0x1e1e1e
 #define C_PANEL 0x252525
@@ -138,14 +139,14 @@ static void frame(Drawable d, int x, int y, int w, int h, unsigned rgb) {
  * without ever cutting a multibyte character in half. */
 static int to_chars16_n(const char *s, int bytes, XChar2b *out, int max) {
     const unsigned char *p = (const unsigned char *)s;
-    int n = 0, left = bytes;
-    while (*p && n < max && left != 0) {
+    const unsigned char *end = bytes >= 0 ? p + bytes : NULL;
+    int n = 0;
+    while (*p && n < max && (!end || p < end)) {
         int c = u8next(&p);
         if (c > 0xFFFF) c = '?';
         out[n].byte1 = (c >> 8) & 255;
         out[n].byte2 = c & 255;
         n++;
-        if (left > 0) left--;
     }
     return n;
 }
@@ -158,8 +159,9 @@ static int to_chars16(const char *s, XChar2b *out, int max) {
 static int mono_w, w_size_ref, w_date_ref;
 static int cp_count_n(const char *s, int bytes) {
     const unsigned char *p = (const unsigned char *)s;
-    int n = 0, left = bytes;
-    while (*p && left != 0) { u8next(&p); n++; if (left > 0) left--; }
+    const unsigned char *end = bytes >= 0 ? p + bytes : NULL;
+    int n = 0;
+    while (*p && (!end || p < end)) { u8next(&p); n++; }
     return n;
 }
 static int text_w(const char *s) {
@@ -446,17 +448,34 @@ static void draw_icon(Drawable d, int x, int y, int kind, unsigned bg) {
 typedef struct {
     char s[600];
     int cur, sel_start, sel_end, sel_anchor, off;
+    int readonly;
 } Edit;
 #define EDIT_MAX 500
 
 static int edit_active;
-static int edit_readonly;
 static int edit_drag_anchor = -1;
 static char *edit_clip;
 static size_t edit_clip_len;
-static int edit_xsel_owner;
+static int edit_clip_owner;      /* CLIPBOARD owned by the line editor */
+static int text_clip_owner;      /* CLIPBOARD owned by the text editor */
+static int text_primary_owner;   /* PRIMARY owned by the text editor */
 static char edit_undo_buf[600];
 static int edit_undo_valid;
+static int edit_undo_cur;        /* cursor position inside edit_undo_buf */
+
+static void edit_clip_own(void) {
+    if (!edit_clip || !edit_clip_len) return;
+    if (text_primary_owner) {
+        /* Only drop PRIMARY if we really are its owner: blindly setting
+         * owner=None could clear another application's selection. */
+        if (XGetSelectionOwner(dpy, XA_PRIMARY) == mainwin)
+            XSetSelectionOwner(dpy, XA_PRIMARY, None, CurrentTime);
+        text_primary_owner = 0;
+    }
+    edit_clip_owner = 1;
+    text_clip_owner = 0;
+    XSetSelectionOwner(dpy, XInternAtom(dpy, "CLIPBOARD", False), mainwin, CurrentTime);
+}
 
 static void edit_set(Edit *e, const char *t) {
     size_t n = strlen(t);
@@ -471,28 +490,23 @@ static void edit_set(Edit *e, const char *t) {
     e->sel_end = -1;
     e->sel_anchor = -1;
     e->off = 0;
+    e->readonly = 0;
     edit_undo_valid = 0;
 }
-static void edit_insert(Edit *e, const char *t, int n) {
-    if (e->sel_start >= 0 && e->sel_end > e->sel_start) {
-        /* delete selection */
-        int a = e->sel_start, b = e->sel_end;
-        memmove(e->s + a, e->s + b, (size_t)(strlen(e->s) - (size_t)b + 1));
-        e->cur = a;
-        e->sel_start = e->sel_end = -1;
-    }
-    int len = (int)strlen(e->s);
-    if (len + n > EDIT_MAX) return;
-    memmove(e->s + e->cur + n, e->s + e->cur, (size_t)(len - e->cur + 1));
-    memcpy(e->s + e->cur, t, (size_t)n);
-    e->cur += n;
+/* One-step undo for the line editor: remember the whole string and the
+ * cursor position before the action, so Ctrl+Z restores the cursor instead
+ * of moving it to the end of the line. */
+static void edit_undo_save(Edit *e) {
+    snprintf(edit_undo_buf, sizeof edit_undo_buf, "%s", e->s);
+    edit_undo_cur = e->cur;
+    edit_undo_valid = 1;
 }
 /* Returns 1 if the key was used. lat = Latin keysym (layout independent). */
 static int edit_key(Edit *e, KeySym ks, KeySym lat, const char *txt, int n, unsigned st) {
     int len = (int)strlen(e->s);
     int ctrl = (st & ControlMask) != 0;
     /* read-only mode: only selection and copy allowed */
-    if (edit_readonly) {
+    if (e->readonly) {
         int has_sel = (e->sel_start >= 0 && e->sel_end >= 0 && e->sel_start != e->sel_end);
         int shift = (st & ShiftMask) != 0;
         if (ctrl && lat == XK_a) { e->sel_start = 0; e->sel_end = len; e->cur = len; return 1; }
@@ -501,9 +515,10 @@ static int edit_key(Edit *e, KeySym ks, KeySym lat, const char *txt, int n, unsi
                 int a = e->sel_start < e->sel_end ? e->sel_start : e->sel_end;
                 int b = e->sel_start < e->sel_end ? e->sel_end : e->sel_start;
                 free(edit_clip); edit_clip = malloc(b - a + 1);
-                if (edit_clip) { memcpy(edit_clip, e->s + a, b - a); edit_clip[b-a] = 0; edit_clip_len = b - a; edit_xsel_owner = 1; XSetSelectionOwner(dpy, XInternAtom(dpy, "CLIPBOARD", False), mainwin, CurrentTime); }
+                if (edit_clip) { memcpy(edit_clip, e->s + a, b - a); edit_clip[b-a] = 0; edit_clip_len = b - a; edit_clip_own(); }
+                else edit_clip_len = 0;
             } else if (e->s[0]) {
-                free(edit_clip); edit_clip = strdup(e->s); edit_clip_len = strlen(e->s); edit_xsel_owner = 1; XSetSelectionOwner(dpy, XInternAtom(dpy, "CLIPBOARD", False), mainwin, CurrentTime);
+                free(edit_clip); edit_clip = strdup(e->s); edit_clip_len = edit_clip ? strlen(e->s) : 0; edit_clip_own();
             }
             return 1;
         }
@@ -559,20 +574,21 @@ static int edit_key(Edit *e, KeySym ks, KeySym lat, const char *txt, int n, unsi
             int a = e->sel_start < e->sel_end ? e->sel_start : e->sel_end;
             int b = e->sel_start < e->sel_end ? e->sel_end : e->sel_start;
             free(edit_clip); edit_clip = malloc(b - a + 1);
-            if (edit_clip) { memcpy(edit_clip, e->s + a, b - a); edit_clip[b-a] = 0; edit_clip_len = b - a; edit_xsel_owner = 1; XSetSelectionOwner(dpy, XInternAtom(dpy, "CLIPBOARD", False), mainwin, CurrentTime); }
+            if (edit_clip) { memcpy(edit_clip, e->s + a, b - a); edit_clip[b-a] = 0; edit_clip_len = b - a; edit_clip_own(); }
+            else edit_clip_len = 0;
         } else if (e->s[0]) {
-            free(edit_clip); edit_clip = strdup(e->s); edit_clip_len = strlen(e->s); edit_xsel_owner = 1; XSetSelectionOwner(dpy, XInternAtom(dpy, "CLIPBOARD", False), mainwin, CurrentTime);
+            free(edit_clip); edit_clip = strdup(e->s); edit_clip_len = edit_clip ? strlen(e->s) : 0; edit_clip_own();
         }
         return 1;
     }
     if (ctrl && lat == XK_x) {
         if (has_sel) {
-            snprintf(edit_undo_buf, sizeof edit_undo_buf, "%s", e->s);
-            edit_undo_valid = 1;
+            edit_undo_save(e);
             int a = e->sel_start < e->sel_end ? e->sel_start : e->sel_end;
             int b = e->sel_start < e->sel_end ? e->sel_end : e->sel_start;
             free(edit_clip); edit_clip = malloc(b - a + 1);
-            if (edit_clip) { memcpy(edit_clip, e->s + a, b - a); edit_clip[b-a] = 0; edit_clip_len = b - a; edit_xsel_owner = 1; XSetSelectionOwner(dpy, XInternAtom(dpy, "CLIPBOARD", False), mainwin, CurrentTime); }
+            if (edit_clip) { memcpy(edit_clip, e->s + a, b - a); edit_clip[b-a] = 0; edit_clip_len = b - a; edit_clip_own(); }
+            else edit_clip_len = 0;
             memmove(e->s + a, e->s + b, (size_t)(len - b + 1));
             e->cur = a;
             e->sel_start = e->sel_end = -1;
@@ -581,8 +597,7 @@ static int edit_key(Edit *e, KeySym ks, KeySym lat, const char *txt, int n, unsi
     }
     if (ctrl && lat == XK_v) {
         if (edit_clip && edit_clip_len) {
-            snprintf(edit_undo_buf, sizeof edit_undo_buf, "%s", e->s);
-            edit_undo_valid = 1;
+            edit_undo_save(e);
             if (has_sel) {
                 int a = e->sel_start < e->sel_end ? e->sel_start : e->sel_end;
             int b = e->sel_start < e->sel_end ? e->sel_end : e->sel_start;
@@ -603,18 +618,21 @@ static int edit_key(Edit *e, KeySym ks, KeySym lat, const char *txt, int n, unsi
     if (ctrl && lat == XK_z) {
         if (edit_undo_valid) {
             char tmp[600];
+            int cur = edit_undo_cur;          /* cursor before the undone action */
             snprintf(tmp, sizeof tmp, "%s", e->s);
             snprintf(e->s, sizeof e->s, "%s", edit_undo_buf);
             snprintf(edit_undo_buf, sizeof edit_undo_buf, "%s", tmp);
-            e->cur = (int)strlen(e->s);
+            edit_undo_cur = e->cur;           /* remember cursor for redo */
+            if (cur < 0) cur = 0;
+            if (cur > (int)strlen(e->s)) cur = (int)strlen(e->s);
+            e->cur = cur;
             e->sel_start = e->sel_end = -1;
         }
         return 1;
     }
     if (ks == XK_BackSpace) {
         /* save undo */
-        snprintf(edit_undo_buf, sizeof edit_undo_buf, "%s", e->s);
-        edit_undo_valid = 1;
+        edit_undo_save(e);
         if (has_sel) {
             int a = e->sel_start < e->sel_end ? e->sel_start : e->sel_end;
             int b = e->sel_start < e->sel_end ? e->sel_end : e->sel_start;
@@ -630,16 +648,14 @@ static int edit_key(Edit *e, KeySym ks, KeySym lat, const char *txt, int n, unsi
     }
     if (ks == XK_Delete || ks == XK_KP_Delete) {
         if (has_sel) {
-            snprintf(edit_undo_buf, sizeof edit_undo_buf, "%s", e->s);
-            edit_undo_valid = 1;
+            edit_undo_save(e);
             int a = e->sel_start < e->sel_end ? e->sel_start : e->sel_end;
             int b = e->sel_start < e->sel_end ? e->sel_end : e->sel_start;
             memmove(e->s + a, e->s + b, (size_t)(len - b + 1));
             e->cur = a;
             e->sel_start = e->sel_end = -1;
         } else if (e->cur < len) {
-            snprintf(edit_undo_buf, sizeof edit_undo_buf, "%s", e->s);
-            edit_undo_valid = 1;
+            edit_undo_save(e);
             int q = u8nexti(e->s, e->cur);
             memmove(e->s + e->cur, e->s + q, (size_t)(len - q + 1));
         }
@@ -691,8 +707,7 @@ static int edit_key(Edit *e, KeySym ks, KeySym lat, const char *txt, int n, unsi
     /* typing */
     if (n > 0 && !(st & (ControlMask | Mod1Mask)) && (unsigned char)txt[0] >= 0x20 &&
         txt[0] != 0x7f) {
-        snprintf(edit_undo_buf, sizeof edit_undo_buf, "%s", e->s);
-        edit_undo_valid = 1;
+        edit_undo_save(e);
         if (e->sel_start >= 0 && e->sel_end > e->sel_start) {
             int a = e->sel_start < e->sel_end ? e->sel_start : e->sel_end;
             int b = e->sel_start < e->sel_end ? e->sel_end : e->sel_start;
@@ -731,7 +746,7 @@ static void edit_draw(Drawable d, int x, int y, int w, int h, Edit *e, int focus
     if (e->off > 0 && tw - e->off < avail) e->off = tw > avail ? tw - avail : 0;
     XRectangle r = {(short)(x + 3), (short)(y + 1), (unsigned short)(w - 6), (unsigned short)(h - 2)};
     XSetClipRectangles(dpy, gc, 0, 0, &r, 1, Unsorted);
-    if (e->sel_start >= 0 && e->sel_end >= 0 && e->sel_start != e->sel_end && e->s[0]) {
+    if (focused && e->sel_start >= 0 && e->sel_end >= 0 && e->sel_start != e->sel_end && e->s[0]) {
         int a = e->sel_start < e->sel_end ? e->sel_start : e->sel_end;
         int b = e->sel_start < e->sel_end ? e->sel_end : e->sel_start;
         int x0 = x + 6 - e->off + text_wn(e->s, a);
@@ -774,7 +789,6 @@ static int text_scroll_x;       /* horizontal char offset */
 static int text_modified;
 static char *text_clip;         /* internal clipboard */
 static size_t text_clip_len;
-static int text_xsel_owner;     /* we own X selection */
 static long cursor_blink_last = 0;
 
 /* visual (wrapped) rows */
@@ -784,6 +798,8 @@ static int vrow_n, vrow_cap;
 /* search state */
 static Edit search_ed;
 static int search_active;
+static int search_pending;      /* debounce: do not rescan on every keystroke */
+static long search_due;
 static int hover_sb = -1;
 static long hover_sb_clear_at = 0;
 static size_t search_origin_cur;
@@ -844,6 +860,16 @@ static int hover_btn = -1;
 static int drag_sb;
 
 static Edit pathed;
+
+/* Drop focus from the address bar and clear its selection highlight. */
+static void edit_blur(void) {
+    if (!edit_active && pathed.sel_start < 0 && pathed.sel_end < 0) return;
+    edit_active = 0;
+    pathed.sel_start = pathed.sel_end = -1;
+    pathed.sel_anchor = -1;
+    edit_drag_anchor = -1;
+    dirty = 1;
+}
 
 
 static char msg[300];
@@ -946,9 +972,57 @@ static void duc_set(const char *name, off_t size) {
     duc[duc_n].name = nm;
     duc[duc_n++].size = size;
 }
+/* Name hash used while a listing is being built.  arc_add_listed() used to
+ * call find_ent() (linear) for every archive member, which made opening a
+ * large ISO/archive O(n^2).  The hash is reset in free_ents() and is only
+ * consulted during loading (indices are stable until the final qsort). */
+static int *arc_seen;
+static unsigned arc_seen_cap, arc_seen_n;
+static unsigned arc_hash(const char *s) {
+    unsigned h = 2166136261u;
+    while (*s) { h ^= (unsigned char)*s++; h *= 16777619u; }
+    return h;
+}
+static void arc_seen_reset(void) {
+    free(arc_seen);
+    arc_seen = NULL;
+    arc_seen_cap = arc_seen_n = 0;
+}
+static void arc_seen_insert(int idx) {
+    unsigned mask = arc_seen_cap - 1;
+    unsigned h = arc_hash(ents[idx].name) & mask;
+    while (arc_seen[h]) h = (h + 1) & mask;
+    arc_seen[h] = idx + 1;
+    arc_seen_n++;
+}
+static void arc_seen_add(int idx) {
+    if (!arc_seen_cap || arc_seen_n * 2 >= arc_seen_cap) {
+        unsigned nc = arc_seen_cap ? arc_seen_cap * 2 : 256;
+        int *old = arc_seen;
+        unsigned oldcap = arc_seen_cap;
+        int *nh = calloc(nc, sizeof(int));
+        if (!nh) return;                 /* out of memory: fall back to no cache */
+        arc_seen = nh; arc_seen_cap = nc; arc_seen_n = 0;
+        for (unsigned i = 0; i < oldcap; i++)
+            if (old[i]) arc_seen_insert(old[i] - 1);
+        free(old);
+    }
+    arc_seen_insert(idx);
+}
+static int arc_seen_has(const char *name) {
+    if (!arc_seen_cap) return 0;
+    unsigned mask = arc_seen_cap - 1;
+    unsigned h = arc_hash(name) & mask;
+    while (arc_seen[h]) {
+        if (!strcmp(ents[arc_seen[h] - 1].name, name)) return 1;
+        h = (h + 1) & mask;
+    }
+    return 0;
+}
 static void free_ents(void) {
     for (int i = 0; i < nents; i++) free(ents[i].name);
     nents = 0;
+    arc_seen_reset();
 }
 static Entry *add_ent(const char *name, off_t size, time_t mtime, int is_dir) {
     if (nents == capents) {
@@ -964,6 +1038,7 @@ static Entry *add_ent(const char *name, off_t size, time_t mtime, int is_dir) {
     e->mtime = mtime;
     e->is_dir = is_dir;
     e->is_link = 0;
+    arc_seen_add(nents - 1);
     return e;
 }
 static int load_dir(void) {
@@ -1184,10 +1259,10 @@ static void arc_add_listed(const char *raw, int folder, off_t size, const char *
     char *slash = strchr(path, '/');
     if (slash) {
         *slash = 0;
-        if (*path && find_ent(path) < 0) add_ent(path, -1, 0, 1);
+        if (*path && !arc_seen_has(path)) add_ent(path, -1, 0, 1);
         return;
     }
-    if (find_ent(path) >= 0) return;
+    if (arc_seen_has(path)) return;
     add_ent(path, is_dir ? -1 : size, arc_date(date), is_dir);
 }
 static int is_tar_name(const char *p) {
@@ -1200,14 +1275,71 @@ static int is_tar_name(const char *p) {
 static int is_ar_name(const char *p) {
     return ends_with_ci(p, ".deb") || ends_with_ci(p, ".ar") || ends_with_ci(p, ".a");
 }
-static int load_tar(void) {
-    char q[PATH_MAX * 4 + 4], cmd[PATH_MAX * 4 + 64];
-    if (shquote(arc_path, q, sizeof q) != 0) {
-        set_msg("Archive path is too long"); return 0;
+/* Run argv with its stdout on a pipe.  No shell is involved, so archive
+ * names never need quoting and cannot be reinterpreted. */
+static FILE *pipe_argv(pid_t *out_pid, char *const argv[], const char *workdir) {
+    int p[2];
+    if (pipe(p) < 0) return NULL;
+    pid_t pid = fork();
+    if (pid < 0) { close(p[0]); close(p[1]); return NULL; }
+    if (pid == 0) {
+        close(p[0]);
+        int nul = open("/dev/null", O_RDONLY);
+        if (nul >= 0) dup2(nul, 0);
+        int err = open("/dev/null", O_WRONLY);
+        if (err >= 0) dup2(err, 2);
+        dup2(p[1], 1);
+        if (workdir && chdir(workdir) != 0) _exit(127);
+        execvp(argv[0], argv);
+        _exit(127);
     }
+    close(p[1]);
+    FILE *f = fdopen(p[0], "r");
+    if (!f) {
+        close(p[0]);
+        int st;
+        while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
+        return NULL;
+    }
+    *out_pid = pid;
+    return f;
+}
+static int close_pipe(FILE *f, pid_t pid) {
+    if (!f) return -1;
+    fclose(f);
+    int st = 0;
+    while (waitpid(pid, &st, 0) < 0) { if (errno != EINTR) return -1; }
+    return WIFEXITED(st) ? WEXITSTATUS(st) : -1;
+}
+/* Synchronous fork/exec used where the result is needed immediately (opening
+ * a nested archive).  Replaces system()/popen() with a shell. */
+static int run_wait_io(char *const argv[], const char *workdir, const char *outfile) {
+    pid_t pid = fork();
+    if (pid < 0) return -1;
+    if (pid == 0) {
+        int nul = open("/dev/null", O_RDONLY);
+        if (nul >= 0) dup2(nul, 0);
+        if (outfile) {
+            int ofd = open(outfile, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+            if (ofd < 0) _exit(127);
+            dup2(ofd, 1);
+            if (ofd != 1) close(ofd);
+        }
+        int err = open("/dev/null", O_WRONLY);
+        if (err >= 0) dup2(err, 2);
+        if (workdir && chdir(workdir) != 0) _exit(127);
+        execvp(argv[0], argv);
+        _exit(127);
+    }
+    int st = 0;
+    while (waitpid(pid, &st, 0) < 0) { if (errno != EINTR) return -1; }
+    return WIFEXITED(st) ? WEXITSTATUS(st) : -1;
+}
+static int load_tar(void) {
     /* GNU tar lists and reads compressed tarballs transparently. */
-    snprintf(cmd, sizeof cmd, "tar -tvf %s", q);
-    FILE *f = popen(cmd, "r");
+    char *av[] = {"tar", "-tvf", arc_path, NULL};
+    pid_t lp = 0;
+    FILE *f = pipe_argv(&lp, av, NULL);
     if (!f) { set_msg("Cannot run tar to list the archive"); return 0; }
     free_ents();
     du_stale = 1;
@@ -1238,7 +1370,7 @@ static int load_tar(void) {
         arc_add_listed(path, folder ? 1 : 0, (off_t)sz, dt);
     }
     free(line);
-    int rc = pclose(f);
+    int rc = close_pipe(f, lp);
     qsort(ents, (size_t)nents, sizeof(Entry), ent_cmp);
     if (sel) memset(sel, 0, (size_t)capents);
     cur = anchor = -1;
@@ -1246,13 +1378,10 @@ static int load_tar(void) {
     return 1;
 }
 static int load_ar(void) {
-    char q[PATH_MAX * 4 + 4], cmd[PATH_MAX * 4 + 64];
-    if (shquote(arc_path, q, sizeof q) != 0) {
-        set_msg("Archive path is too long"); return 0;
-    }
     /* ar t lists member names; reliable for .deb/.ar even when 7z output varies. */
-    snprintf(cmd, sizeof cmd, "ar t %s", q);
-    FILE *f = popen(cmd, "r");
+    char *av[] = {"ar", "t", arc_path, NULL};
+    pid_t lp = 0;
+    FILE *f = pipe_argv(&lp, av, NULL);
     if (!f) return 0;
     free_ents();
     du_stale = 1;
@@ -1265,7 +1394,7 @@ static int load_ar(void) {
         arc_add_listed(line, 0, 0, "");
     }
     free(line);
-    int rc = pclose(f);
+    int rc = close_pipe(f, lp);
     qsort(ents, (size_t)nents, sizeof(Entry), ent_cmp);
     if (sel) memset(sel, 0, (size_t)capents);
     cur = anchor = -1;
@@ -1279,12 +1408,9 @@ static int load_archive(void) {
     /* .deb/.ar: prefer ar for reliable member listing across 7z versions. */
     if (is_ar_name(arc_path)) return load_ar();
 
-    char q[PATH_MAX * 4 + 4], cmd[PATH_MAX * 4 + 80];
-    if (shquote(arc_path, q, sizeof q) != 0) {
-        set_msg("Archive path is too long"); return 0;
-    }
-    snprintf(cmd, sizeof cmd, "7z l -slt -- %s", q);
-    FILE *f = popen(cmd, "r");
+    char *av[] = {"7z", "l", "-slt", "--", arc_path, NULL};
+    pid_t lp = 0;
+    FILE *f = pipe_argv(&lp, av, NULL);
     if (!f) { set_msg("Cannot run 7z to list the archive"); return 0; }
     free_ents();
     du_stale = 1;
@@ -1328,7 +1454,7 @@ static int load_archive(void) {
     }
     if (*path) arc_add_listed(path, folder, size, date);
     free(line);
-    int rc = pclose(f);
+    int rc = close_pipe(f, lp);
     /* Plain compressed streams (xz/gz/bz2/zst) look like archives to 7z but
      * have no member entries; if it's a tar stream, list it as tar. */
     if (nents == 0 && (is_tar_name(arc_path) ||
@@ -1351,24 +1477,22 @@ static int arc_extract_flat(const char *member, const char *name, char *outdir, 
     char tmpl[] = "/tmp/xfiles-arc-XXXXXX";
     char *dir = mkdtemp(tmpl);
     if (!dir) { set_msg("Cannot create temporary folder"); return 0; }
-    char qa[PATH_MAX * 4 + 4], qm[PATH_MAX * 4 + 4], qd[PATH_MAX * 4 + 4], qf[PATH_MAX * 4 + 4];
     snprintf(outfile, fsz, "%s/%s", dir, name);
-    if (shquote(arc_path, qa, sizeof qa) || shquote(member, qm, sizeof qm) ||
-        shquote(dir, qd, sizeof qd) || shquote(outfile, qf, sizeof qf)) {
-        rmdir(dir); set_msg("Path is too long to extract"); return 0;
-    }
-    char cmd[PATH_MAX * 16 + 256];
     int rc;
     if (is_tar_name(arc_path)) {
-        snprintf(cmd, sizeof cmd, "tar --no-wildcards -xOf %s -- %s > %s", qa, qm, qf);
+        char *av[] = {"tar", "--no-wildcards", "-xOf", arc_path, "--", (char *)member, NULL};
+        rc = run_wait_io(av, NULL, outfile);
     } else if (is_ar_name(arc_path)) {
         /* ar x extracts into CWD; extract the single member by name. */
-        snprintf(cmd, sizeof cmd, "cd %s && ar x %s %s", qd, qa, qm);
+        char *av[] = {"ar", "x", arc_path, "--", (char *)member, NULL};
+        rc = run_wait_io(av, dir, NULL);
     } else {
         /* -e: extract without directory names (flat) into outdir. */
-        snprintf(cmd, sizeof cmd, "7z e -y -bso0 -bsp0 -o%s -- %s -- %s", qd, qa, qm);
+        char od[PATH_MAX + 4];
+        snprintf(od, sizeof od, "-o%s", dir);
+        char *av[] = {"7z", "e", "-y", "-bso0", "-bsp0", od, "--", arc_path, "--", (char *)member, NULL};
+        rc = run_wait_io(av, NULL, NULL);
     }
-    rc = system(cmd);
     if (rc != 0) { unlink(outfile); rmdir(dir); set_msg("Cannot extract %s from archive", name); return 0; }
     if (access(outfile, F_OK) != 0) {
         /* Some tools name the output after basename(member). */
@@ -1413,7 +1537,7 @@ static int arc_enter_nested(const char *member, const char *name) {
         set_msg("Cannot read nested archive: %s", name);
         return 0;
     }
-    edit_active = 0; scroll_row = 0; typebuf[0] = 0;
+    edit_blur(); scroll_row = 0; typebuf[0] = 0;
     watch_cwd(); set_title();
     dirty = 1;
     return 1;
@@ -1425,10 +1549,9 @@ static int arc_enter(const char *file, int push, const char *select_name) {
     if (stat(rp, &st) != 0 || !S_ISREG(st.st_mode) || !looks_like_archive(rp)) {
         set_msg("Not an archive: %s", rp); return 0;
     }
-    int was_in = in_archive;
     char old_cwd[PATH_MAX]; snprintf(old_cwd, sizeof old_cwd, "%s", cwd);
     if (in_archive) arc_leave_all();
-    edit_active = 0;
+    edit_blur();
     arcsp = 0;
     arc_tmpfile = arc_tmpdir = NULL;
     snprintf(arc_path, sizeof arc_path, "%s", rp);
@@ -1450,7 +1573,7 @@ static int arc_enter(const char *file, int push, const char *select_name) {
         return 0;
     }
     if (push) hist_push(rp);
-    edit_active = 0;
+    edit_blur();
     scroll_row = 0;
     typebuf[0] = 0;
     watch_cwd();
@@ -1468,7 +1591,7 @@ static void arc_open_dir(const char *name) {
     if (arc_sub[0]) snprintf(next, sizeof next, "%s/%s", arc_sub, name);
     else snprintf(next, sizeof next, "%s", name);
     snprintf(arc_sub, sizeof arc_sub, "%s", next);
-    edit_active = 0;
+    edit_blur();
     arc_sync_cwd();
     if (!load_dir()) {
         snprintf(arc_sub, sizeof arc_sub, "%s", old);
@@ -1606,7 +1729,7 @@ static int go(const char *path, int push, const char *select_name) {
         return 0;
     }
     if (push) hist_push(rp);
-    edit_active = 0;
+    edit_blur();
     scroll_row = 0;
     typebuf[0] = 0;
     watch_cwd();
@@ -1733,20 +1856,24 @@ static void update_drives(void) {
     ndrives = n;
     if (ch) {
         dirty = 1;
-        if (is_drive_path(cwd) && strcmp(cwd, "/") && access(cwd, F_OK) != 0) reload();
+        /* Inside an archive `cwd` is synthetic ("/media/usb/[a.zip]") and never
+         * exists, so checking it here made the archive reload every 2 s. */
+        if (!in_archive && is_drive_path(cwd) && strcmp(cwd, "/") && access(cwd, F_OK) != 0) reload();
     }
 }
 
 /* ------------------------------------------------------------ job queue */
 
 typedef struct {
-    char *argv[8];
+    char *argv[JOB_ARGS];
     char desc[200];
     int kind; /* 0 plain, 1 eject, 2 move (clears clipboard) */
     int pct;              /* -1 unknown, else 0..100 */
     char pitem[256];      /* current item being processed (for status) */
     long pdone, ptotal;   /* counted progress (e.g. extracted/total files) */
     int pmode;            /* 0 none, 1 parse % from output, 2 count lines */
+    char *outfile;        /* redirect stdout here (tar -xOf) */
+    char *workdir;        /* chdir here before exec (ar x) */
 } Job;
 static Job jq[JQ_CAP];
 static int jq_head, jq_n;
@@ -1764,24 +1891,41 @@ static char jline[512];
 static int jline_n;
 
 static void free_job(Job *j) {
-    for (int i = 0; j->argv[i] && i < 8; i++) { free(j->argv[i]); j->argv[i] = NULL; }
+    for (int i = 0; i < JOB_ARGS && j->argv[i]; i++) { free(j->argv[i]); j->argv[i] = NULL; }
+    free(j->outfile); j->outfile = NULL;
+    free(j->workdir); j->workdir = NULL;
 }
-static void job_add(int kind, const char *desc, ...) {
-    if (jq_n >= JQ_CAP) { set_msg("Too many queued operations"); return; }
+static void job_set_io(Job *j, const char *outfile, const char *workdir) {
+    if (!j) return;
+    free(j->outfile); j->outfile = outfile ? strdup(outfile) : NULL;
+    free(j->workdir); j->workdir = workdir ? strdup(workdir) : NULL;
+}
+static Job *job_add_argv(int kind, const char *desc, char *const *argv) {
+    if (jq_n >= JQ_CAP) { set_msg("Too many queued operations"); return NULL; }
     Job *j = &jq[(jq_head + jq_n) % JQ_CAP];
     memset(j, 0, sizeof *j);
     snprintf(j->desc, sizeof j->desc, "%s", desc);
     j->kind = kind;
     j->pct = -1;
-    va_list ap;
-    va_start(ap, desc);
-    int n = 0;
-    const char *a;
-    while ((a = va_arg(ap, const char *)) && n < 7) j->argv[n++] = strdup(a);
-    va_end(ap);
+    for (int i = 0; argv[i] && i < JOB_ARGS - 1; i++) {
+        j->argv[i] = strdup(argv[i]);
+        if (!j->argv[i]) { free_job(j); return NULL; }
+    }
     jq_n++;
     batch_total++;
     dirty = 1;
+    return j;
+}
+static void job_add(int kind, const char *desc, ...) {
+    char *av[JOB_ARGS];
+    int n = 0;
+    va_list ap;
+    va_start(ap, desc);
+    const char *a;
+    while (n < JOB_ARGS - 1 && (a = va_arg(ap, const char *))) av[n++] = (char *)a;
+    va_end(ap);
+    av[n] = NULL;
+    job_add_argv(kind, desc, av);
 }
 static Job *job_last(void) {
     if (jq_n <= 0) return NULL;
@@ -1931,9 +2075,17 @@ static void start_next_job(void) {
         if (pid == 0) {
             int nul = open("/dev/null", O_RDONLY);
             if (nul >= 0) dup2(nul, 0);
-            dup2(p[1], 1);
+            if (jcur.outfile) {
+                int ofd = open(jcur.outfile, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+                if (ofd < 0) _exit(127);
+                dup2(ofd, 1);
+                if (ofd != 1) close(ofd);
+            } else {
+                dup2(p[1], 1);
+            }
             dup2(p[1], 2);
-            if (cwd[0] && chdir(cwd) != 0) _exit(127);
+            if (jcur.workdir) { if (chdir(jcur.workdir) != 0) _exit(127); }
+            else if (cwd[0] && chdir(cwd) != 0) _exit(127);
             execv(path, jcur.argv);
             _exit(127);
         }
@@ -1978,7 +2130,12 @@ static int sel_has_archive(void) {
     if (in_archive) return 0;
     int n = 0;
     for (int i = 0; i < nents; i++)
-        if (sel[i]) { n++; if (!looks_like_archive(ents[i].name)) return 0; }
+        if (sel[i]) {
+            char p[PATH_MAX];
+            full_path(p, sizeof p, cwd, ents[i].name);
+            n++;
+            if (!looks_like_archive(p)) return 0;
+        }
     return n > 0;
 }
 /* Derive extraction folder name from archive filename (strip known extensions). */
@@ -2005,19 +2162,21 @@ static void extract_to(const char *dest) {
     mkdir(dest, 0755);
     int n = 0;
     for (int i = 0; i < nents; i++) {
-        if (!sel[i] || !looks_like_archive(ents[i].name)) continue;
-        char src[PATH_MAX], dname[300], outdir[PATH_MAX], desc[200];
+        if (!sel[i]) continue;
+        char src[PATH_MAX], outdir[PATH_MAX], desc[200];
         full_path(src, sizeof src, cwd, ents[i].name);
+        if (!looks_like_archive(src)) continue;
         snprintf(outdir, sizeof outdir, "%s", dest);
         snprintf(desc, sizeof desc, "Extracting %s", ents[i].name);
-        if (is_tar_name(ents[i].name)) {
-            job_add(0, desc, "tar", "-xf", src, "-C", outdir, (char *)NULL);
+        if (is_tar_name(src)) {
+            char *av[] = {"tar", "-xf", src, "-C", outdir, NULL};
+            if (job_add_argv(0, desc, av)) n++;
         } else {
             char od[PATH_MAX + 4];
             snprintf(od, sizeof od, "-o%s", outdir);
-            job_add(0, desc, "7z", "x", "-y", od, src, (char *)NULL);
+            char *av[] = {"7z", "x", "-y", od, src, NULL};
+            if (job_add_argv(0, desc, av)) n++;
         }
-        n++;
     }
     if (n == 0) { set_msg("Select archive file(s) to extract"); return; }
     start_next_job();
@@ -2039,9 +2198,10 @@ static void extract_selected(void) {
     if (in_archive) { set_msg("Extraction is not available inside an archive"); return; }
     if (!sel_has_archive()) { set_msg("Select archive file(s) to extract"); return; }
     for (int i = 0; i < nents; i++) {
-        if (!sel[i] || !looks_like_archive(ents[i].name)) continue;
+        if (!sel[i]) continue;
         char src[PATH_MAX], dname[300], dest[PATH_MAX], desc[200];
         full_path(src, sizeof src, cwd, ents[i].name);
+        if (!looks_like_archive(src)) continue;
         extract_dirname(ents[i].name, dname, sizeof dname);
         if (!valid_name(dname) || !dname[0]) snprintf(dname, sizeof dname, "%s_extracted", ents[i].name);
         unique_path(dest, sizeof dest, cwd, dname, 1);
@@ -2050,37 +2210,19 @@ static void extract_selected(void) {
             continue;
         }
         snprintf(desc, sizeof desc, "Extracting %s", ents[i].name);
-        if (is_tar_name(ents[i].name)) {
-            /* pre-count entries for percentage */
-            long total = 0;
-            char qsrc[PATH_MAX * 4 + 4], cnt[PATH_MAX * 4 + 80];
-            if (shquote(src, qsrc, sizeof qsrc) == 0) {
-                snprintf(cnt, sizeof cnt, "tar -tf %s 2>/dev/null | wc -l", qsrc);
-                FILE *p = popen(cnt, "r");
-                if (p) { if (fscanf(p, "%ld", &total) != 1) total = 0; pclose(p); }
-            }
-            job_add(0, desc, "tar", "-xvf", src, "-C", dest, (char *)NULL);
-            Job *j = job_last();
-            if (j) { j->pmode = 2; j->ptotal = total; j->pct = total > 0 ? 0 : -1; }
+        if (is_tar_name(src)) {
+            char *av[] = {"tar", "-xvf", src, "-C", dest, NULL};
+            Job *j = job_add_argv(0, desc, av);
+            /* No synchronous "tar -tf | wc -l" pre-count: it froze the UI on
+             * large archives.  Progress is counted from -xvf output instead. */
+            if (j) { j->pmode = 2; j->ptotal = 0; j->pct = -1; }
         } else {
             /* 7z: -bb1 prints processed filenames, -bsp1 prints percent progress */
-            job_add(0, desc, "7z", "x", "-y", "-bsp1", "-bb1", src, (char *)NULL);
-            /* 7z needs -oDIR without space but argv is easier with shell-less form by
-             * passing "-o<path>" as one argument */
-            Job *j = job_last();
-            if (j) {
-                /* replace last arg with -o<dest> + src ordering: 7z x -y -bsp1 -bb1 -oDEST SRC */
-                /* reconstruct properly */
-                free(j->argv[6]); j->argv[6] = NULL;
-                char od[PATH_MAX + 4];
-                snprintf(od, sizeof od, "-o%s", dest);
-                /* args currently: 7z x -y -bsp1 -bb1 src NULL -> need -o dest before src */
-                char *srcarg = j->argv[5];
-                j->argv[5] = strdup(od);
-                j->argv[6] = srcarg;
-                j->argv[7] = NULL;
-                j->pmode = 1; j->pct = 0;
-            }
+            char od[PATH_MAX + 4];
+            snprintf(od, sizeof od, "-o%s", dest);
+            char *av[] = {"7z", "x", "-y", "-bsp1", "-bb1", od, src, NULL};
+            Job *j = job_add_argv(0, desc, av);
+            if (j) { j->pmode = 1; j->pct = 0; }
         }
     }
     start_next_job();
@@ -2350,43 +2492,55 @@ static int nsel(void);
 static int ask(const char *title, const char *text, Edit *ed, int cancel_btn);
 static void last_op_clear(void);
 
+/* Directory the child should run in when the current view is an archive:
+ * `cwd` is synthetic ("/media/x/[a.zip]") and does not exist. */
+static const char *job_base_dir(void) {
+    static char d[PATH_MAX];
+    if (!in_archive) return NULL;
+    snprintf(d, sizeof d, "%s", arc_path);
+    char *sl = strrchr(d, '/');
+    if (sl && sl != d) *sl = 0;
+    else snprintf(d, sizeof d, "/");
+    return d;
+}
+
 /* Extract selected archive members to a chosen directory. */
 static void arc_extract_to(const char *dest) {
     if (!in_archive) return;
     /* ensure dest exists */
     mkdir(dest, 0755);
     int n = 0;
+    int have_sel = nsel() > 0;
+    const char *base = job_base_dir();
     for (int i = 0; i < nents; i++) {
-        if (!sel[i] && !(cur == i)) continue;
-        /* if no selection, only current item */
-        if (nsel() > 0 && !sel[i]) continue;
+        if (have_sel ? !sel[i] : cur != i) continue;
         if (ents[i].is_dir) continue;
         char member[PATH_MAX];
         if (arc_sub[0]) snprintf(member, sizeof member, "%s/%s", arc_sub, ents[i].name);
         else snprintf(member, sizeof member, "%s", ents[i].name);
-        char qa[PATH_MAX*4+4], qm[PATH_MAX*4+4], qd[PATH_MAX*4+4], qf[PATH_MAX*4+4];
-        char outfile[PATH_MAX];
+        char outfile[PATH_MAX], desc[220];
         snprintf(outfile, sizeof outfile, "%s/%s", dest, ents[i].name);
-        if (shquote(arc_path, qa, sizeof qa) || shquote(member, qm, sizeof qm) ||
-            shquote(dest, qd, sizeof qd) || shquote(outfile, qf, sizeof qf)) {
-            set_msg("Path too long"); continue;
-        }
-        char cmd[PATH_MAX*16+256];
+        snprintf(desc, sizeof desc, "Extracting %s", ents[i].name);
+        int ok = 1;
         if (is_tar_name(arc_path)) {
-            snprintf(cmd, sizeof cmd, "tar --no-wildcards -xOf %s -- %s > %s", qa, qm, qf);
+            char *av[] = {"tar", "--no-wildcards", "-xOf", arc_path, "--", member, NULL};
+            Job *j = job_add_argv(0, desc, av);
+            if (j) job_set_io(j, outfile, base); else ok = 0;
         } else if (is_ar_name(arc_path)) {
-            snprintf(cmd, sizeof cmd, "cd %s && ar x %s %s", qd, qa, qm);
+            char *av[] = {"ar", "x", arc_path, "--", member, NULL};
+            Job *j = job_add_argv(0, desc, av);
+            if (j) job_set_io(j, NULL, dest); else ok = 0;
         } else {
-            snprintf(cmd, sizeof cmd, "7z e -y -bso0 -bsp0 -o%s -- %s -- %s", qd, qa, qm);
+            char od[PATH_MAX + 4];
+            snprintf(od, sizeof od, "-o%s", dest);
+            char *av[] = {"7z", "e", "-y", "-bso0", "-bsp0", od, "--", arc_path, "--", member, NULL};
+            Job *j = job_add_argv(0, desc, av);
+            if (j) job_set_io(j, NULL, base); else ok = 0;
         }
-        if (system(cmd) != 0) { set_msg("Cannot extract %s", ents[i].name); continue; }
-        /* ar extracts by basename into dest; rename if needed */
-        n++;
+        if (ok) n++;
     }
-    if (nsel() == 0 && cur >= 0 && cur < nents && !ents[cur].is_dir) {
-        /* extract current if nothing selected */
-    }
-    set_msg("Extracted %d file(s) to %s", n > 0 ? n : 0, dest);
+    if (n) start_next_job();
+    if (n) set_msg("Extracting %d file(s) to %s", n, dest);
     dirty = 1;
 }
 
@@ -2402,57 +2556,65 @@ static void arc_extract_to_prompt(void) {
 
 static void arc_delete_selected(void) {
     if (!in_archive) return;
-    /* collect selected members */
+    int have_sel = nsel() > 0;
     int n = 0;
-    for (int i = 0; i < nents; i++) if (sel[i] && !ents[i].is_dir) n++;
-    if (n == 0 && cur >= 0 && cur < nents && !ents[cur].is_dir) n = 1;
+    for (int i = 0; i < nents; i++)
+        if ((have_sel ? sel[i] : cur == i) && !ents[i].is_dir) n++;
     if (n == 0) { set_msg("Select file(s) to delete"); return; }
     /* tar: not supported in place */
     if (is_tar_name(arc_path)) { set_msg("Delete is not supported for tar archives"); return; }
-    /* build member list */
-    char cmd[PATH_MAX * 16 + 256];
-    char qa[PATH_MAX*4+4];
-    if (shquote(arc_path, qa, sizeof qa) != 0) { set_msg("Path too long"); return; }
-    /* use 7z d for 7z/zip, ar d for ar */
+    char **mems = calloc((size_t)n, sizeof(char *));
+    if (!mems) { set_msg("Out of memory"); return; }
+    int k = 0;
+    for (int i = 0; i < nents && k < n; i++) {
+        if ((have_sel ? !sel[i] : cur != i) || ents[i].is_dir) continue;
+        char member[PATH_MAX];
+        if (arc_sub[0]) snprintf(member, sizeof member, "%s/%s", arc_sub, ents[i].name);
+        else snprintf(member, sizeof member, "%s", ents[i].name);
+        mems[k] = strdup(member);
+        if (mems[k]) k++;
+    }
+    const char *base = job_base_dir();
+    int queued = 0;
+    /* use 7z d for 7z/zip, ar d for ar; all of it goes through the job queue
+     * so the UI keeps running while the archive is rewritten. */
     if (is_ar_name(arc_path)) {
-        /* ar d one by one */
-        for (int i = 0; i < nents; i++) {
-            if (nsel() > 0 && !sel[i]) continue;
-            if (sel[i] == 0 && !(nsel() == 0 && cur == i)) continue;
-            if (ents[i].is_dir) continue;
-            char member[PATH_MAX];
-            if (arc_sub[0]) snprintf(member, sizeof member, "%s/%s", arc_sub, ents[i].name);
-            else snprintf(member, sizeof member, "%s", ents[i].name);
-            char qm[PATH_MAX*4+4];
-            if (shquote(member, qm, sizeof qm) != 0) continue;
-            char c[PATH_MAX*8+256];
-            snprintf(c, sizeof c, "ar d %s %s", qa, qm);
-            system(c);
+        for (int i = 0; i < k; i++) {
+            char desc[220];
+            snprintf(desc, sizeof desc, "Deleting %s", mems[i]);
+            char *av[] = {"ar", "d", arc_path, "--", mems[i], NULL};
+            Job *j = job_add_argv(0, desc, av);
+            if (j) { job_set_io(j, NULL, base); queued++; }
         }
     } else {
-        /* 7z d */
-        /* build command with all members */
-        char *buf = malloc(PATH_MAX * 64 + 256);
-        if (!buf) return;
-        snprintf(buf, PATH_MAX * 64 + 256, "7z d -y -- %s", qa);
-        for (int i = 0; i < nents; i++) {
-            if (nsel() > 0 && !sel[i]) continue;
-            if (nsel() == 0 && !(cur == i)) continue;
-            if (ents[i].is_dir) continue;
-            char member[PATH_MAX];
-            if (arc_sub[0]) snprintf(member, sizeof member, "%s/%s", arc_sub, ents[i].name);
-            else snprintf(member, sizeof member, "%s", ents[i].name);
-            char qm[PATH_MAX*4+4];
-            if (shquote(member, qm, sizeof qm) != 0) continue;
-            size_t l = strlen(buf);
-            snprintf(buf + l, PATH_MAX * 64 + 256 - l, " -- %s", qm);
+        char *av[JOB_ARGS];
+        int ac = 0, chunk_n = 0;
+        for (int i = 0; i < k; i++) {
+            if (ac == 0) { av[0] = "7z"; av[1] = "d"; av[2] = "-y"; av[3] = "--"; av[4] = arc_path; ac = 5; chunk_n = 0; }
+            if (ac + 2 >= JOB_ARGS) {
+                av[ac] = NULL;
+                char desc[220];
+                snprintf(desc, sizeof desc, "Deleting %d file(s) from archive", chunk_n);
+                Job *j = job_add_argv(0, desc, av);
+                if (j) { job_set_io(j, NULL, base); queued++; }
+                av[0] = "7z"; av[1] = "d"; av[2] = "-y"; av[3] = "--"; av[4] = arc_path; ac = 5; chunk_n = 0;
+            }
+            av[ac++] = "--";
+            av[ac++] = mems[i];
+            chunk_n++;
         }
-        system(buf);
-        free(buf);
+        if (ac > 5) {
+            av[ac] = NULL;
+            char desc[220];
+            snprintf(desc, sizeof desc, "Deleting %d file(s) from archive", chunk_n);
+            Job *j = job_add_argv(0, desc, av);
+            if (j) { job_set_io(j, NULL, base); queued++; }
+        }
     }
-    /* reload archive listing */
-    arc_sync_cwd();
-    if (!load_dir()) set_msg("Cannot reload archive");
+    for (int i = 0; i < k; i++) free(mems[i]);
+    free(mems);
+    if (queued) start_next_job();
+    if (queued) set_msg("Deleting %d file(s) from archive", k);
     last_op_clear();
     dirty = 1;
 }
@@ -2491,10 +2653,18 @@ static const char *base_of(const char *p) {
     const char *s = strrchr(p, '/');
     return s ? s + 1 : p;
 }
-/* A name that does not exist yet in dir: "a (copy).txt", "a (copy 2).txt" */
-static void unique_path(char *out, size_t osz, const char *dir, const char *name, int is_dir) {
+/* A name that does not exist yet in dir: "a (copy).txt", "a (copy 2).txt".
+ * taken[] lets one batch (e.g. pasting several same-named files) reserve
+ * destinations that are queued but not created yet. */
+static int taken_has(char **taken, int ntaken, const char *p) {
+    for (int i = 0; i < ntaken; i++)
+        if (taken[i] && !strcmp(taken[i], p)) return 1;
+    return 0;
+}
+static void unique_path_avoid(char *out, size_t osz, const char *dir, const char *name,
+                              int is_dir, char **taken, int ntaken) {
     full_path(out, osz, dir, name);
-    if (!exists_lstat(out)) return;
+    if (!exists_lstat(out) && !taken_has(taken, ntaken, out)) return;
     char base[300], ext[300] = "";
     snprintf(base, sizeof base, "%s", name);
     char *dot = strrchr(base, '.');
@@ -2507,8 +2677,11 @@ static void unique_path(char *out, size_t osz, const char *dir, const char *name
         if (i == 1) snprintf(n2, sizeof n2, "%s (copy)%s", base, ext);
         else snprintf(n2, sizeof n2, "%s (copy %d)%s", base, i, ext);
         full_path(out, osz, dir, n2);
-        if (!exists_lstat(out)) return;
+        if (!exists_lstat(out) && !taken_has(taken, ntaken, out)) return;
     }
+}
+static void unique_path(char *out, size_t osz, const char *dir, const char *name, int is_dir) {
+    unique_path_avoid(out, osz, dir, name, is_dir, NULL, 0);
 }
 
 /* last operation tracking for Ctrl+Z undo */
@@ -2536,10 +2709,12 @@ static void paste(void) {
     if (arc_readonly()) return;
     if (!clip_n) return;
     int queued = 0;
-    char **dsts = malloc(sizeof(char*) * (size_t)clip_n);
-    char **srcs = malloc(sizeof(char*) * (size_t)clip_n);
+    char **dsts = calloc((size_t)clip_n, sizeof(char *));
+    char **srcs = calloc((size_t)clip_n, sizeof(char *));
+    if (!dsts || !srcs) { free(dsts); free(srcs); set_msg("Out of memory"); return; }
     int nd = 0, ns = 0;
     for (int i = 0; i < clip_n; i++) {
+        if (jq_n >= JQ_CAP) { set_msg("Too many queued operations"); break; }
         struct stat st;
         if (lstat(clip[i], &st) != 0) { set_msg("%s no longer exists", base_of(clip[i])); continue; }
         int isdir = S_ISDIR(st.st_mode);
@@ -2553,14 +2728,21 @@ static void paste(void) {
             continue;
         }
         char dest[PATH_MAX], d[260];
-        unique_path(dest, sizeof dest, cwd, base_of(clip[i]), isdir);
+        /* Reserve a name among destinations queued in this same paste: the
+         * files do not exist yet, so unique_path() alone would hand the same
+         * target to several sources and lose data. */
+        unique_path_avoid(dest, sizeof dest, cwd, base_of(clip[i]), isdir, dsts, nd);
+        char *dstr = strdup(dest), *sstr = strdup(clip[i]);
+        if (!dstr || !sstr) { free(dstr); free(sstr); set_msg("Out of memory"); break; }
         snprintf(d, sizeof d, "%s %s", clip_cut ? "Moving" : "Copying", base_of(clip[i]));
+        int before = jq_n;
         if (clip_cut) job_add(2, d, "mv", "-v", "--", clip[i], dest, (char *)NULL);
         else job_add(0, d, "cp", "-av", "--", clip[i], dest, (char *)NULL);
-        { Job *j = job_last(); if (j) { j->pmode = 2; j->pct = -1; } }
-        if (dsts) dsts[nd] = strdup(dest);
-        if (srcs) srcs[ns] = strdup(clip[i]);
-        nd++; ns++;
+        Job *j = jq_n > before ? job_last() : NULL;
+        if (!j) { free(dstr); free(sstr); set_msg("Out of memory"); break; }
+        j->pmode = 2; j->pct = -1;
+        dsts[nd++] = dstr;
+        srcs[ns++] = sstr;
         queued++;
     }
     if (queued) start_next_job();
@@ -2689,8 +2871,9 @@ static void perm_delete(char **paths, int n) {
     for (int i = 0; i < n; i++) {
         char d[300];
         snprintf(d, sizeof d, "Deleting %s", base_of(paths[i]));
+        int before = jq_n;
         job_add(0, d, "rm", "-rfv", "--", paths[i], (char *)NULL);
-        Job *j = job_last();
+        Job *j = jq_n > before ? job_last() : NULL;
         if (j) { j->pmode = 2; j->pct = -1; }
     }
     start_next_job();
@@ -2742,21 +2925,14 @@ static void delete_selected(int permanent) {
 
 static void empty_trash(void) {
     if (!ask("Empty trash", "Permanently delete everything in the trash?", NULL, 1)) return;
-    /* Count items for rough progress, then delete with -print. */
-    char cntcmd[PATH_MAX * 2 + 80], ctf[PATH_MAX * 4 + 4], cti[PATH_MAX * 4 + 4];
-    long tfc = 0, tic = 0;
-    if (shquote(trash_files, ctf, sizeof ctf) == 0) {
-        snprintf(cntcmd, sizeof cntcmd, "find %s -mindepth 1 2>/dev/null | wc -l", ctf);
-        FILE *p = popen(cntcmd, "r"); if (p) { if (fscanf(p, "%ld", &tfc) != 1) tfc = 0; pclose(p); }
-    }
-    if (shquote(trash_info, cti, sizeof cti) == 0) {
-        snprintf(cntcmd, sizeof cntcmd, "find %s -mindepth 1 2>/dev/null | wc -l", cti);
-        FILE *p = popen(cntcmd, "r"); if (p) { if (fscanf(p, "%ld", &tic) != 1) tic = 0; pclose(p); }
-    }
+    /* No synchronous "find | wc -l" pre-count: it could freeze on a huge
+     * trash.  Progress is counted from find -print output instead. */
+    int before = jq_n;
     job_add(0, "Emptying trash (files)", "find", trash_files, "-mindepth", "1", "-print", "-delete", (char *)NULL);
-    { Job *j = job_last(); if (j) { j->pmode = 2; j->ptotal = tfc; j->pct = tfc ? 0 : -1; } }
+    { Job *j = jq_n > before ? job_last() : NULL; if (j) { j->pmode = 2; j->ptotal = 0; j->pct = -1; } }
+    before = jq_n;
     job_add(0, "Emptying trash (info)", "find", trash_info, "-mindepth", "1", "-print", "-delete", (char *)NULL);
-    { Job *j = job_last(); if (j) { j->pmode = 2; j->ptotal = tic; j->pct = tic ? 0 : -1; } }
+    { Job *j = jq_n > before ? job_last() : NULL; if (j) { j->pmode = 2; j->ptotal = 0; j->pct = -1; } }
     start_next_job();
 }
 
@@ -3065,7 +3241,7 @@ static void text_open(const char *path) {
     }
     if (!text_load(path)) { set_msg("Cannot open %s", base_of(path)); return; }
     text_mode = 1;
-    edit_active = 0;
+    edit_blur();
     search_active = 0;
     set_title();
     memset(&search_ed, 0, sizeof search_ed);
@@ -3099,17 +3275,13 @@ static size_t wrap_row_end(size_t start, size_t le) {
     int vc = viscols();
     size_t q = start;
     int ncp = 0;
-    while (q < le) {
-        size_t nq = u8nexti(text_buf, (int)q);
-        if (nq == q) { q++; if (q > le) q = le; ncp++; if (q >= le) break; continue; }
-        q = nq; ncp++;
-    }
-    if (ncp <= vc) return le;
-    q = start;
-    for (int i = 0; i < vc && q < le; i++) {
+    /* Only look at one row's worth of characters; counting the whole logical
+     * line first made opening a file with a single huge line O(n^2). */
+    while (q < le && ncp < vc) {
         size_t nq = u8nexti(text_buf, (int)q);
         if (nq == q) { q++; if (q > le) q = le; }
         else q = nq;
+        ncp++;
     }
     if (q >= le) return le;
     size_t last_break = 0; int found = 0;
@@ -3381,11 +3553,16 @@ static void text_copy(void) {
     free(text_clip);
     text_clip = malloc(b - a + 1);
     if (text_clip) { memcpy(text_clip, text_buf + a, b - a); text_clip[b-a] = 0; text_clip_len = b - a; }
+    else text_clip_len = 0;
     /* X clipboard ownership (best effort) */
-    text_xsel_owner = 1;
-    Atom xa_clip = XInternAtom(dpy, "CLIPBOARD", False);
-    XSetSelectionOwner(dpy, xa_clip, mainwin, CurrentTime);
-    XSetSelectionOwner(dpy, XA_PRIMARY, mainwin, CurrentTime);
+    if (text_clip && text_clip_len) {
+        text_clip_owner = 1;
+        text_primary_owner = 1;
+        edit_clip_owner = 0;
+        Atom xa_clip = XInternAtom(dpy, "CLIPBOARD", False);
+        XSetSelectionOwner(dpy, xa_clip, mainwin, CurrentTime);
+        XSetSelectionOwner(dpy, XA_PRIMARY, mainwin, CurrentTime);
+    }
 }
 
 static void text_cut(void) {
@@ -3560,6 +3737,7 @@ static void text_search_clear(void) {
     free(search_hits); search_hits = NULL;
     search_nhits = 0; search_hitcap = 0; search_hit_idx = -1;
     search_origin_saved = 0;
+    search_pending = 0;
 }
 
 static void text_select_match(int i) {
@@ -3575,7 +3753,7 @@ static void text_select_match(int i) {
     /* scroll to show (по началу совпадения) */
     int li = text_line_index(pos);
     int line_h = font_h + 4;
-    int max_lines = (win_h - TB_H - HDR_H - ST_H) / line_h;
+    int max_lines = (win_h - TB_H - ST_H) / line_h;
     if (max_lines < 1) max_lines = 1;
     if (li < text_scroll_y) text_scroll_y = li;
     if (li >= text_scroll_y + max_lines) text_scroll_y = li - max_lines + 1;
@@ -3668,18 +3846,21 @@ static void text_key(XKeyEvent *ke) {
     if (search_active) {
         if (ks == XK_Escape) {
             search_active = 0;
+            search_pending = 0;
             cursor_blink_visible = 1;
             cursor_blink_last = now_ms();
             dirty = 1;
             return;
         }
-        if (ks == XK_Return || ks == XK_KP_Enter) { text_do_find(); return; }
+        if (ks == XK_Return || ks == XK_KP_Enter) { search_pending = 0; text_do_find(); return; }
         if (ks == XK_Left) { text_search_prev(); return; }
         if (ks == XK_Right) { text_search_next(); return; }
         cursor_blink_visible = 1;
         cursor_blink_last = now_ms();
         edit_key(&search_ed, ks, lat, b, n, st);
-        text_do_find();
+        /* Rescan after a short pause, not for every character typed. */
+        search_pending = 1;
+        search_due = now_ms() + 250;
         return;
     }
     if (ctrl) {
@@ -3706,6 +3887,17 @@ static void text_key(XKeyEvent *ke) {
             cursor_blink_visible = 1;
             cursor_blink_last = now_ms();
             dirty = 1;
+            return;
+        case XK_l:
+            edit_active = 1;
+            edit_set(&pathed, text_path);
+            pathed.readonly = 1;
+            pathed.sel_start = 0;
+            pathed.sel_end = (int)strlen(pathed.s);
+            pathed.cur = pathed.sel_end;
+            cursor_blink_visible = 1;
+            cursor_blink_last = now_ms();
+            edit_drag_anchor = -1;
             return;
         case XK_a: text_select_all(); return;
         case XK_c: text_copy(); return;
@@ -3788,8 +3980,8 @@ static void text_key(XKeyEvent *ke) {
     }
     if (ks == XK_Home) { text_home(); return; }
     if (ks == XK_End) { text_end(); return; }
-    if (ks == XK_Page_Up) { text_page_up((win_h - TB_H - HDR_H - ST_H) / (font_h + 4)); return; }
-    if (ks == XK_Page_Down) { text_page_down((win_h - TB_H - HDR_H - ST_H) / (font_h + 4)); return; }
+    if (ks == XK_Page_Up) { text_page_up((win_h - TB_H - ST_H) / (font_h + 4)); return; }
+    if (ks == XK_Page_Down) { text_page_down((win_h - TB_H - ST_H) / (font_h + 4)); return; }
     /* typed text */
     if (n > 0 && !alt && (unsigned char)b[0] >= 0x20) {
         if (text_has_sel) text_delete_selection();
@@ -4367,8 +4559,9 @@ static void zip_selected(void) {
     if (bad) { free(cmd); set_msg("Path is too long for zip"); return; }
     char desc[160];
     snprintf(desc, sizeof desc, "Creating %s", outbase);
+    int before = jq_n;
     job_add(0, desc, "sh", "-c", cmd, NULL);
-    { Job *j = job_last(); if (j) { j->pmode = 2; j->pct = -1; } }
+    { Job *j = jq_n > before ? job_last() : NULL; if (j) { j->pmode = 2; j->pct = -1; } }
     free(cmd);
     set_msg("Creating %s", outbase);
 }
@@ -4500,17 +4693,140 @@ static int menu_run(int x, int y, MItem *items, int n) {
     return pm.result;
 }
 
+/* --------------------------------------------------- address bar menu */
+enum { A_SELALL = 200, A_DEL, A_CUT, A_COPY, A_PASTE };
+
+static int addr_has_sel(void) {
+    return pathed.sel_start >= 0 && pathed.sel_end >= 0 && pathed.sel_start != pathed.sel_end;
+}
+
+/* Focus the field without touching an existing selection. */
+static void addr_focus(void) {
+    if (edit_active) return;
+    edit_active = 1;
+    if (text_mode) { edit_set(&pathed, text_path); pathed.readonly = 1; }
+    else { edit_set(&pathed, cwd); pathed.readonly = in_archive; }
+    pathed.sel_start = pathed.sel_end = -1;
+    pathed.cur = (int)strlen(pathed.s);
+    cursor_blink_visible = 1;
+    cursor_blink_last = now_ms();
+}
+
+static void addr_sel_all(void) {
+    pathed.sel_start = 0;
+    pathed.sel_end = (int)strlen(pathed.s);
+    pathed.cur = pathed.sel_end;
+    cursor_blink_visible = 1;
+    cursor_blink_last = now_ms();
+    dirty = 1;
+}
+
+static void addr_copy(int cut) {
+    if (!addr_has_sel()) return;
+    int a = pathed.sel_start < pathed.sel_end ? pathed.sel_start : pathed.sel_end;
+    int b = pathed.sel_start < pathed.sel_end ? pathed.sel_end : pathed.sel_start;
+    free(edit_clip); edit_clip = malloc((size_t)(b - a) + 1);
+    if (edit_clip) {
+        memcpy(edit_clip, pathed.s + a, (size_t)(b - a));
+        edit_clip[b - a] = 0;
+        edit_clip_len = (size_t)(b - a);
+        edit_clip_own();
+    } else edit_clip_len = 0;
+    if (cut) {
+        int len = (int)strlen(pathed.s);
+        edit_undo_save(&pathed);
+        memmove(pathed.s + a, pathed.s + b, (size_t)(len - b + 1));
+        pathed.cur = a;
+        pathed.sel_start = pathed.sel_end = -1;
+    }
+    dirty = 1;
+}
+
+static void addr_del(void) {
+    if (!addr_has_sel()) return;
+    int a = pathed.sel_start < pathed.sel_end ? pathed.sel_start : pathed.sel_end;
+    int b = pathed.sel_start < pathed.sel_end ? pathed.sel_end : pathed.sel_start;
+    int len = (int)strlen(pathed.s);
+    edit_undo_save(&pathed);
+    memmove(pathed.s + a, pathed.s + b, (size_t)(len - b + 1));
+    pathed.cur = a;
+    pathed.sel_start = pathed.sel_end = -1;
+    dirty = 1;
+}
+
+static void addr_paste(void) {
+    if (!edit_clip || !edit_clip_len) return;
+    int len = (int)strlen(pathed.s);
+    edit_undo_save(&pathed);
+    if (addr_has_sel()) {
+        int a = pathed.sel_start < pathed.sel_end ? pathed.sel_start : pathed.sel_end;
+        int b = pathed.sel_start < pathed.sel_end ? pathed.sel_end : pathed.sel_start;
+        memmove(pathed.s + a, pathed.s + b, (size_t)(len - b + 1));
+        pathed.cur = a;
+        pathed.sel_start = pathed.sel_end = -1;
+        len = (int)strlen(pathed.s);
+    }
+    if (len + (int)edit_clip_len < (int)sizeof(pathed.s) - 1) {
+        memmove(pathed.s + pathed.cur + edit_clip_len, pathed.s + pathed.cur, (size_t)(len - pathed.cur + 1));
+        memcpy(pathed.s + pathed.cur, edit_clip, edit_clip_len);
+        pathed.cur += (int)edit_clip_len;
+    }
+    dirty = 1;
+}
+
+static void addr_context_menu(int x, int y) {
+    addr_focus();
+    MItem m[8];
+    int n = 0, has = addr_has_sel();
+    int len = (int)strlen(pathed.s);
+    int a = has ? (pathed.sel_start < pathed.sel_end ? pathed.sel_start : pathed.sel_end) : -1;
+    int b = has ? (pathed.sel_start < pathed.sel_end ? pathed.sel_end : pathed.sel_start) : -1;
+    int full = has && a == 0 && b == len;   /* whole line already selected */
+    m[n++] = (MItem){"Cut", "Ctrl+X", A_CUT, has};
+    m[n++] = (MItem){"Copy", "Ctrl+C", A_COPY, has};
+    m[n++] = (MItem){"Paste", "Ctrl+V", A_PASTE, edit_clip && edit_clip_len};
+    m[n++] = (MItem){"Delete", "Del", A_DEL, has};
+    m[n++] = (MItem){"Select all", "Ctrl+A", A_SELALL, len > 0 && !full};
+    int id = menu_run(x, y, m, n);
+    switch (id) {
+    case A_SELALL: addr_sel_all(); break;
+    case A_DEL: addr_del(); break;
+    case A_CUT: addr_copy(1); break;
+    case A_COPY: addr_copy(0); break;
+    case A_PASTE: addr_paste(); break;
+    }
+}
+
 /* ------------------------------------------------------------ actions */
 
 static void open_selected(void) {
     int n = nsel();
     if (!n) return;
-    if (n == 1) {
-        for (int i = 0; i < nents; i++) if (sel[i]) { Entry e = ents[i]; e.name = strdup(ents[i].name); open_entry(&e); free(e.name); break; }
-        return;
+    /* Copy the names before opening anything: opening an archive or a text
+     * file reloads the listing and frees ents[], so walking ents[] while
+     * calling open_entry() is a use-after-free. */
+    char **names = calloc((size_t)n, sizeof(char *));
+    int *dirs = calloc((size_t)n, sizeof(int));
+    if (!names || !dirs) { free(names); free(dirs); set_msg("Out of memory"); return; }
+    int k = 0;
+    for (int i = 0; i < nents && k < n; i++) {
+        if (!sel[i]) continue;
+        if (n > 1 && ents[i].is_dir) continue;
+        names[k] = strdup(ents[i].name);
+        if (!names[k]) continue;
+        dirs[k] = ents[i].is_dir;
+        k++;
     }
-    for (int i = 0; i < nents; i++)
-        if (sel[i] && !ents[i].is_dir) open_entry(&ents[i]);
+    for (int i = 0; i < k; i++) {
+        Entry e;
+        memset(&e, 0, sizeof e);
+        e.name = names[i];
+        e.is_dir = dirs[i];
+        open_entry(&e);
+        free(names[i]);
+    }
+    free(names);
+    free(dirs);
 }
 static void select_only(int i) {
     memset(sel, 0, (size_t)capents);
@@ -4690,14 +5006,15 @@ static void main_key(XKeyEvent *ke) {
     unsigned st = ke->state;
     int ctrl = (st & ControlMask) != 0, alt = (st & Mod1Mask) != 0, shift = (st & ShiftMask) != 0;
     if (edit_active) {
-        if (ks == XK_Return || ks == XK_KP_Enter) { if (edit_readonly) { edit_active = 0; pathed.sel_start = pathed.sel_end = -1; } else path_go(); }
-        else if (ks == XK_Escape) { edit_active = 0; pathed.sel_start = pathed.sel_end = -1; }
+        if (ks == XK_Return || ks == XK_KP_Enter) { if (pathed.readonly) edit_blur(); else path_go(); }
+        else if (ks == XK_Escape) edit_blur();
         else edit_key(&pathed, ks, lat, b, n, st);
         dirty = 1;
         return;
     }
     dirty = 1;
     if (ks == XK_Escape) {
+        edit_blur();   /* clear any leftover address-bar selection */
         if (jpid > 0 || jq_n > 0) cancel_jobs();
         else { select_only(-1); typebuf[0] = 0; }
         return;
@@ -4738,7 +5055,7 @@ static void main_key(XKeyEvent *ke) {
             last_op_clear();
             return;
         case XK_h: show_hidden = !show_hidden; reload(); return;
-        case XK_l: edit_active = 1; edit_set(&pathed, cwd); edit_readonly = in_archive || text_mode; pathed.sel_start = 0; pathed.sel_end = (int)strlen(pathed.s); pathed.cur = pathed.sel_end; cursor_blink_visible = 1; cursor_blink_last = now_ms(); edit_drag_anchor = -1; return;
+        case XK_l: edit_active = 1; edit_set(&pathed, cwd); pathed.readonly = in_archive || text_mode; pathed.sel_start = 0; pathed.sel_end = (int)strlen(pathed.s); pathed.cur = pathed.sel_end; cursor_blink_visible = 1; cursor_blink_last = now_ms(); edit_drag_anchor = -1; return;
         case XK_m:
             if (shift) open_context_menu_key(); else open_places_menu();
             return;
@@ -4843,7 +5160,7 @@ static void sb_set(int y) {
 
 static void text_byte_at_xy(int x, int y, size_t *out_pos) {
     int line_h = font_h + 4;
-    int yy = y - (TB_H + HDR_H);
+    int yy = y - TB_H;
     if (yy < 0) yy = 0;
     int li = yy / line_h;
     if (li < 0) li = 0;
@@ -4873,11 +5190,23 @@ static void text_byte_at_xy(int x, int y, size_t *out_pos) {
 }
 
 static void main_button(XButtonEvent *be) {
+    /* A click anywhere outside the address-bar field removes focus and the
+     * selection, so the old highlight does not stay visible. */
+    int on_addr = be->y < TB_H && be->x >= 6 + NBTN * 32 + 6;
+    if (!on_addr) edit_blur();
     if (text_mode) {
         int x = be->x, y = be->y, w = win_w;
         if (be->button == Button4) { text_scroll_y -= 3; if (text_scroll_y < 0) text_scroll_y = 0; dirty = 1; return; }
         if (be->button == Button5) { text_scroll_y += 3; dirty = 1; return; }
         if (be->button == Button3) {
+            int apx = 6 + NBTN * 32 + 6;
+            if (y < TB_H && x >= apx) {
+                Window d; int rx, ry;
+                XTranslateCoordinates(dpy, mainwin, root, x, y, &rx, &ry, &d);
+                addr_context_menu(rx, ry);
+                dirty = 1;
+                return;
+            }
             Window d; int rx, ry;
             XTranslateCoordinates(dpy, mainwin, root, x, y, &rx, &ry, &d);
             MItem m[12];
@@ -4931,7 +5260,7 @@ static void main_button(XButtonEvent *be) {
             }
             int px = 6 + NBTN * 32 + 6;
             if (x >= px) {
-                if (!edit_active) { edit_active = 1; edit_set(&pathed, text_path); edit_readonly = 1; pathed.sel_start = 0; pathed.sel_end = (int)strlen(pathed.s); pathed.cur = pathed.sel_end; cursor_blink_visible = 1; cursor_blink_last = now_ms(); }
+                if (!edit_active) { edit_active = 1; edit_set(&pathed, text_path); pathed.readonly = 1; pathed.sel_start = 0; pathed.sel_end = (int)strlen(pathed.s); pathed.cur = pathed.sel_end; cursor_blink_visible = 1; cursor_blink_last = now_ms(); }
                 else edit_click(&pathed, x - px);
                 dirty = 1;
             }
@@ -4939,7 +5268,7 @@ static void main_button(XButtonEvent *be) {
         }
         /* status bar: search + icons */
         if (y >= win_h - ST_H) {
-            int sy = win_h - ST_H, sh = ST_H, by = win_h - ST_H + 2;
+            int sy = win_h - ST_H, sh = ST_H;
             /* search field */
             int sx = 6 + 40;
             if (x >= sx && x < sx + 120 && y >= sy && y < sy + sh) {
@@ -4982,6 +5311,7 @@ static void main_button(XButtonEvent *be) {
                 return;
             }
             search_active = 0;
+            search_pending = 0;
             dirty = 1;
             return;
         }
@@ -5007,6 +5337,13 @@ static void main_button(XButtonEvent *be) {
     }
     if (y < TB_H) {
         int px = 6 + NBTN * 32 + 6;
+        if (be->button == Button3 && x >= px) {
+            Window d; int rx, ry;
+            XTranslateCoordinates(dpy, mainwin, root, x, y, &rx, &ry, &d);
+            addr_context_menu(rx, ry);
+            dirty = 1;
+            return;
+        }
         if (be->button != Button1) return;
         for (int b = 0; b < NBTN; b++)
             if (x >= 6 + b * 32 && x < 34 + b * 32 && btn_enabled(b)) {
@@ -5017,13 +5354,13 @@ static void main_button(XButtonEvent *be) {
                 return;
             }
         if (x >= px) {
-            if (!edit_active) { edit_active = 1; edit_set(&pathed, cwd); edit_readonly = in_archive || text_mode; pathed.sel_start = 0; pathed.sel_end = (int)strlen(pathed.s); pathed.cur = pathed.sel_end; cursor_blink_visible = 1; cursor_blink_last = now_ms(); }
+            if (!edit_active) { edit_active = 1; edit_set(&pathed, cwd); pathed.readonly = in_archive || text_mode; pathed.sel_start = 0; pathed.sel_end = (int)strlen(pathed.s); pathed.cur = pathed.sel_end; cursor_blink_visible = 1; cursor_blink_last = now_ms(); }
             else edit_click(&pathed, x - px);
             dirty = 1;
         }
         return;
     }
-    if (edit_active) { edit_active = 0; dirty = 1; }
+    edit_blur();
     if (y < list_y()) {
         if (be->button == Button1) {
             int c = sort_hit(x);
@@ -5068,10 +5405,12 @@ static void handle_event(XEvent *ev) {
         }
         break;
     case SelectionClear: {
-        if (ev->xselectionclear.selection == XA_PRIMARY ||
-            ev->xselectionclear.selection == XInternAtom(dpy, "CLIPBOARD", False)) {
-            text_xsel_owner = 0;
-            edit_xsel_owner = 0;
+        Atom sel = ev->xselectionclear.selection;
+        if (sel == XA_PRIMARY) {
+            text_primary_owner = 0;
+        } else if (sel == XInternAtom(dpy, "CLIPBOARD", False)) {
+            text_clip_owner = 0;
+            edit_clip_owner = 0;
         }
         break;
     }
@@ -5086,16 +5425,19 @@ static void handle_event(XEvent *ev) {
         resp.xselection.target = sr->target;
         resp.xselection.time = sr->time;
         resp.xselection.property = None;
-        if (text_xsel_owner && text_clip && text_clip_len) {
+        char *sel_data = NULL;
+        size_t sel_len = 0;
+        Atom xa_clip = XInternAtom(dpy, "CLIPBOARD", False);
+        if (sr->selection == XA_PRIMARY) {
+            if (text_primary_owner) { sel_data = text_clip; sel_len = text_clip_len; }
+        } else if (sr->selection == xa_clip) {
+            if (text_clip_owner) { sel_data = text_clip; sel_len = text_clip_len; }
+            else if (edit_clip_owner) { sel_data = edit_clip; sel_len = edit_clip_len; }
+        }
+        if (sel_data && sel_len) {
             if (sr->target == XA_STRING || sr->target == XInternAtom(dpy, "UTF8_STRING", False)) {
                 XChangeProperty(dpy, sr->requestor, sr->property, sr->target, 8, PropModeReplace,
-                                (unsigned char *)text_clip, (int)text_clip_len);
-                resp.xselection.property = sr->property;
-            }
-        } else if (edit_xsel_owner && edit_clip && edit_clip_len) {
-            if (sr->target == XA_STRING || sr->target == XInternAtom(dpy, "UTF8_STRING", False)) {
-                XChangeProperty(dpy, sr->requestor, sr->property, sr->target, 8, PropModeReplace,
-                                (unsigned char *)edit_clip, (int)edit_clip_len);
+                                (unsigned char *)sel_data, (int)sel_len);
                 resp.xselection.property = sr->property;
             }
         }
@@ -5116,7 +5458,7 @@ static void handle_event(XEvent *ev) {
     }
     case KeyPress:
         if (!modal) {
-            if (text_mode) text_key(&ev->xkey);
+            if (text_mode && !edit_active) text_key(&ev->xkey);
             else main_key(&ev->xkey);
         }
         break;
@@ -5129,7 +5471,7 @@ static void handle_event(XEvent *ev) {
         break;
     case MotionNotify: {
         if (modal) break;
-        if (!text_mode && edit_active && (ev->xmotion.state & Button1Mask)) {
+        if (edit_active && (!text_mode || ev->xmotion.y < TB_H) && (ev->xmotion.state & Button1Mask)) {
             int px = 6 + NBTN * 32 + 6;
             int x = ev->xmotion.x;
             if (x >= px) {
@@ -5177,7 +5519,6 @@ static void handle_event(XEvent *ev) {
                 int sy = win_h - ST_H, sh = ST_H;
                 int sx = 6 + 40;
                 if (x >= sx && x < sx + 120 && y >= sy && y < sy + sh) newh = 0;
-                int px = sx + 120 + 4;
                 if (search_nhits > 0) {
                     /* no hover highlight for nav buttons; highlight only on click/keyboard */
                 }
@@ -5215,6 +5556,7 @@ static void main_iter(int max_wait) {
     if ((jpid > 0 || du_pid > 0 || any_open() || jq_n) && now + 300 < next) next = now + 300;
     if (msg[0] && t_msg > now && t_msg < next) next = t_msg;
     if (t_type > now && t_type < next) next = t_type;
+    if (search_pending && search_due < next) next = search_due;
     if (text_mode && hover_sb_clear_at > now && hover_sb_clear_at < next) next = hover_sb_clear_at;
     if ((text_mode || edit_active) && cursor_blink_last + 500 > now && cursor_blink_last + 500 < next) next = cursor_blink_last + 500;
     int timeout = (int)(next - now);
@@ -5251,6 +5593,7 @@ static void main_iter(int max_wait) {
         handle_event(&ev);
     }
     now = now_ms();
+    if (search_pending && now >= search_due) { search_pending = 0; text_do_find(); }
     if (t_reload && now >= t_reload) {
         t_reload = 0;
         reload();
