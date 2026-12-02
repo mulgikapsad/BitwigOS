@@ -6,9 +6,8 @@ components/*/xpanel
 components/*/xwm
 # backups
 backups/
-# archive (original drafts) optional
-# archive/
+# archive (original drafts, kept locally only)
+archive/
 # os
 .DS_Store
 tmp/
-archive/*.deb
