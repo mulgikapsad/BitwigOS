@@ -8,6 +8,7 @@ components/*/xwm
 backups/
 # archive (original drafts, kept locally only)
 archive/
+claude/
 # os
 .DS_Store
 tmp/
